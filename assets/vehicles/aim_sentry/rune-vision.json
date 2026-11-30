@@ -1,0 +1,8 @@
+{
+  "upstream": "https://github.com/IC-Alan/HWauto_buff2026",
+  "revision": "b499247e8dea4d10baee6825518287430d6e8f96",
+  "model": "buff.onnx",
+  "model_sha256": "c14620fd33fda26379ea655c49145522eeb891f6a9548c0c445f1b1f05199515",
+  "tracker": "config/tracker/tracker.yaml",
+  "tracker_override": "rune-tracker.yaml"
+}

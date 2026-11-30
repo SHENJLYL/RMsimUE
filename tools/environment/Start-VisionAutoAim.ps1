@@ -2,11 +2,20 @@ param(
     [string]$RobotId = 'aim_sentry',
     [int]$Domain = 71,
     [double]$MuzzleSpeedMps = 24.5,
-    [switch]$RequireBehaviorSwitch
+    [switch]$RequireBehaviorSwitch,
+    [switch]$ManualMatch,
+    [switch]$RuntimeReady
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+if ($ManualMatch -and -not $RuntimeReady) {
+    & (Join-Path $PSScriptRoot 'run-env.ps1') -Command @('powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+        '-File', $PSCommandPath, '-ManualMatch', '-RuntimeReady', '-RobotId', $RobotId, '-Domain', $Domain,
+        '-MuzzleSpeedMps', $MuzzleSpeedMps)
+    exit $LASTEXITCODE
+}
 $env:ROS_DOMAIN_ID = "$Domain"
+if ($ManualMatch) { $env:ROS_LOCALHOST_ONLY = '1' }
 
 $pyPaths = @(
     (Join-Path $root 'ros2_ws/src/sp_vision_25'),
@@ -31,15 +40,23 @@ $env:PATH = ($binPaths -join ';') + ';' + $env:PATH
 $env:AMENT_PREFIX_PATH = ($amentPaths -join ';') + $(if ($env:AMENT_PREFIX_PATH) { ';' + $env:AMENT_PREFIX_PATH } else { '' })
 $env:PYTHONPATH = ($pyPaths -join ';') + $(if ($env:PYTHONPATH) { ';' + $env:PYTHONPATH } else { '' })
 
-$reqBt = if ($RequireBehaviorSwitch) { 'true' } else { 'false' }
+$reqBt = if ($RequireBehaviorSwitch -or $ManualMatch) { 'true' } else { 'false' }
 $cppExe = Join-Path $root 'ros2_ws/install_vision/sp_vision_25/lib/sp_vision_25/vision_node.exe'
 $assetsDir = Join-Path $root 'ros2_ws/src/sp_vision_25/assets'
 
+$params = @('--ros-args', '-p', "robot_id:=$RobotId", '-p', "muzzle_speed_mps:=$MuzzleSpeedMps", '-p', "require_behavior_switch:=$reqBt")
+if ($ManualMatch) { $params += @('-p', 'referee_mode:=sim', '-p', 'use_sim_time:=true') }
 if (Test-Path $cppExe) {
     Write-Host "[sp_vision_25] Starting C++17 Vision Auto-Aim (robot_id=$RobotId, domain=$Domain, require_bt=$reqBt)..."
-    & (Join-Path $PSScriptRoot 'run-env.ps1') -Command @($cppExe, '--ros-args', '-p', "robot_id:=$RobotId", '-p', "assets_dir:=$assetsDir", '-p', "muzzle_speed_mps:=$MuzzleSpeedMps", '-p', "require_behavior_switch:=$reqBt")
+    $command = @($cppExe) + $params + @('-p', "assets_dir:=$assetsDir")
 } else {
     Write-Host "[sp_vision_25] C++ binary not found, falling back to Python vision_node (run Build-Vision.ps1 to build C++)..."
-    & (Join-Path $PSScriptRoot 'run-env.ps1') -Command @('python', '-c', 'from sp_vision_25.vision_node import main; main()', '--ros-args', '-p', "robot_id:=$RobotId", '-p', "muzzle_speed_mps:=$MuzzleSpeedMps", '-p', "require_behavior_switch:=$reqBt")
+    $command = @('python', '-c', 'from sp_vision_25.vision_node import main; main()') + $params
+}
+if ($ManualMatch) {
+    $visionArguments = $command[1..($command.Count - 1)]
+    & $command[0] @visionArguments
+} else {
+    & (Join-Path $PSScriptRoot 'run-env.ps1') -Command $command
 }
 exit $LASTEXITCODE

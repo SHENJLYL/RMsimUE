@@ -273,8 +273,8 @@ public:
             FSlateDrawElement::MakeCustomVerts(OutDrawElements, LayerId, WhiteHandle, VertScratch, IdxScratch, nullptr, 0, 0);
         };
 
-        const float RigShiftX = -Owner->ParX * 16.0f * S + Owner->ShakeX * S;
-        const float RigShiftY = -Owner->ParY * 10.0f * S + Owner->ShakeY * S;
+        const float RigShiftX = St.bCommanderMode ? 0.0f : (-Owner->ParX * 16.0f * S + Owner->ShakeX * S);
+        const float RigShiftY = St.bCommanderMode ? 0.0f : (-Owner->ParY * 10.0f * S + Owner->ShakeY * S);
 
         const float BootT = Owner->bBootActive ? Owner->BootProgress : 1.60f;
         const float RingBoot = EaseRhineOut((BootT - 0.35f) / 0.70f);
@@ -474,8 +474,10 @@ public:
                 if (bProtected) return TEXT("护盾保护");
                 return bLargeExposed ? TEXT("大装甲展开") : TEXT("仅小装甲可受击");
             };
-            // RED Wing: Row 1 Base HP + current damageable armor.
-            DrawTextEx(TEXT("红方阵营"), PTopL.Map(0.03f, 0.055f), 10, true, C_Verm);
+            // RED Wing: Row 1 Base HP + current damageable armor + Tech Core defense tag.
+            const FString RedDefTag = St.RedPermanentDefencePct > 0
+                ? FString::Printf(TEXT(" · 核心-%d%%"), St.RedPermanentDefencePct) : FString();
+            DrawTextEx(FString::Printf(TEXT("红方阵营%s"), *RedDefTag), PTopL.Map(0.03f, 0.055f), 10, true, C_Verm);
             DrawTextEx(FString::Printf(TEXT("基地 %d  [%s]"), St.RedBaseHp, BaseStatus(St.bRedBaseProtected, St.bRedBaseLargeArmorExposed)),
                 PTopL.Map(0.97f, 0.06f), 8, true, St.bRedBaseProtected ? C_IvorySoft : C_GoldHi, 1);
             DrawPanelQuad(PTopL, 0.03f, 0.22f, 0.97f, 0.295f, Col8(244, 243, 235, 34), Col8(244, 243, 235, 34));
@@ -498,17 +500,21 @@ public:
                 DrawPanelQuad(PTopL, U0, 0.62f, U1, 0.93f, Col8(244, 243, 235, 22), Col8(244, 243, 235, 22));
                 const FVector2f B[4] = { PTopL.Map(U0, 0.62f), PTopL.Map(U1, 0.62f), PTopL.Map(U1, 0.93f), PTopL.Map(U0, 0.93f) };
                 DrawPolyline(B, 4, U.bIsOwnUnit ? LinCol(255, 224, 176, 235) : LinCol(244, 243, 235, 58), U.bIsOwnUnit ? 1.5f : 0.9f, true);
-                DrawTextEx(U.Code, PTopL.Map(U0 + 0.010f, 0.64f), 8, true, U.Hp > 0 ? C_Ivory : C_SageDark);
-                DrawTextEx(U.Hp > 0 ? FString::FromInt(U.Hp) : TEXT("阵亡"), PTopL.Map(U1 - 0.010f, 0.64f), 8, false, C_Sage, 1);
-                const float P = FMath::Clamp(float(U.Hp) / float(FMath::Max(1, U.MaxHp)), 0.0f, 1.0f);
+                const bool bMaskRobotHp = St.bDartBlackoutActive || (!St.bCommanderMode && St.bFpvVideoCut);
+                DrawTextEx(U.Code, PTopL.Map(U0 + 0.010f, 0.64f), 8, true, (bMaskRobotHp || U.Hp <= 0) ? C_SageDark : C_Ivory);
+                DrawTextEx(bMaskRobotHp ? TEXT("---") : (U.Hp > 0 ? FString::FromInt(U.Hp) : TEXT("阵亡")),
+                    PTopL.Map(U1 - 0.010f, 0.64f), 8, false, C_Sage, 1);
+                const float P = bMaskRobotHp ? 0.0f : FMath::Clamp(float(U.Hp) / float(FMath::Max(1, U.MaxHp)), 0.0f, 1.0f);
                 DrawPanelQuad(PTopL, U0 + 0.012f, 0.84f, U1 - 0.012f, 0.89f, Col8(244, 243, 235, 36), Col8(244, 243, 235, 36));
                 if (P > 0.01f) DrawPanelQuad(PTopL, U0 + 0.012f, 0.84f, U0 + 0.012f + (U1 - U0 - 0.024f) * P, 0.89f, C_Verm, C_Verm);
             }
 
-            // BLUE Wing: Row 1 Base HP + Protected tag
+            // BLUE Wing: Row 1 Base HP + Protected tag + Tech Core defense tag.
+            const FString BlueDefTag = St.BluePermanentDefencePct > 0
+                ? FString::Printf(TEXT("核心-%d%% · "), St.BluePermanentDefencePct) : FString();
             DrawTextEx(FString::Printf(TEXT("[%s]  基地 %d"), BaseStatus(St.bBlueBaseProtected, St.bBlueBaseLargeArmorExposed), St.BlueBaseHp),
                 PTopR.Map(0.03f, 0.06f), 8, true, St.bBlueBaseProtected ? C_IvorySoft : C_GoldHi);
-            DrawTextEx(TEXT("蓝方阵营"), PTopR.Map(0.97f, 0.055f), 10, true, C_Teal, 1);
+            DrawTextEx(FString::Printf(TEXT("%s蓝方阵营"), *BlueDefTag), PTopR.Map(0.97f, 0.055f), 10, true, C_Teal, 1);
             DrawPanelQuad(PTopR, 0.03f, 0.22f, 0.97f, 0.295f, Col8(244, 243, 235, 34), Col8(244, 243, 235, 34));
             const float BluePct = FMath::Clamp(float(St.BlueBaseHp) / float(FMath::Max(1, St.BaseMaxHp)), 0.0f, 1.0f);
             if (Owner->BlueBaseGhostPct > BluePct + 0.002f)
@@ -529,21 +535,25 @@ public:
                 DrawPanelQuad(PTopR, U0, 0.62f, U1, 0.93f, Col8(244, 243, 235, 22), Col8(244, 243, 235, 22));
                 const FVector2f B[4] = { PTopR.Map(U0, 0.62f), PTopR.Map(U1, 0.62f), PTopR.Map(U1, 0.93f), PTopR.Map(U0, 0.93f) };
                 DrawPolyline(B, 4, U.bIsOwnUnit ? LinCol(255, 224, 176, 235) : LinCol(244, 243, 235, 58), U.bIsOwnUnit ? 1.5f : 0.9f, true);
-                DrawTextEx(U.Code, PTopR.Map(U0 + 0.010f, 0.64f), 8, true, U.Hp > 0 ? C_Ivory : C_SageDark);
-                DrawTextEx(U.Hp > 0 ? FString::FromInt(U.Hp) : TEXT("阵亡"), PTopR.Map(U1 - 0.010f, 0.64f), 8, false, C_Sage, 1);
-                const float P = FMath::Clamp(float(U.Hp) / float(FMath::Max(1, U.MaxHp)), 0.0f, 1.0f);
+                const bool bMaskRobotHp = St.bDartBlackoutActive || (!St.bCommanderMode && St.bFpvVideoCut);
+                DrawTextEx(U.Code, PTopR.Map(U0 + 0.010f, 0.64f), 8, true, (bMaskRobotHp || U.Hp <= 0) ? C_SageDark : C_Ivory);
+                DrawTextEx(bMaskRobotHp ? TEXT("---") : (U.Hp > 0 ? FString::FromInt(U.Hp) : TEXT("阵亡")),
+                    PTopR.Map(U1 - 0.010f, 0.64f), 8, false, C_Sage, 1);
+                const float P = bMaskRobotHp ? 0.0f : FMath::Clamp(float(U.Hp) / float(FMath::Max(1, U.MaxHp)), 0.0f, 1.0f);
                 DrawPanelQuad(PTopR, U0 + 0.012f, 0.84f, U1 - 0.012f, 0.89f, Col8(244, 243, 235, 36), Col8(244, 243, 235, 36));
                 if (P > 0.01f) DrawPanelQuad(PTopR, U0 + 0.012f, 0.84f, U0 + 0.012f + (U1 - U0 - 0.024f) * P, 0.89f, C_Teal, C_Teal);
             }
 
-            // Center Clock Core
-            DrawTextEx(FString::Printf(TEXT("< + >  %s  < + >"), *St.MatchPhaseText), PTopC.Map(0.5f, 0.08f), 9, true, C_GoldHi, 0);
+            // Center Clock Core + RMUC 2027 Economy & Tech Core Strip
+            DrawTextEx(FString::Printf(TEXT("< + >  %s  < + >"), *St.MatchPhaseText), PTopC.Map(0.5f, 0.07f), 9, true, C_GoldHi, 0);
             const int32 Sec = FMath::Max(0, FMath::FloorToInt(St.StageRemainSeconds));
-            DrawTextEx(FString::Printf(TEXT("%02d:%02d"), Sec / 60, Sec % 60), PTopC.Map(0.5f, 0.27f), 30, true, C_Ivory, 0);
-            DrawPanelQuad(PTopC, 0.08f, 0.72f, 0.30f, 0.75f, C_Verm, C_Gold);
-            DrawPanelQuad(PTopC, 0.30f, 0.72f, 0.52f, 0.75f, C_Gold, C_Mint);
-            DrawPanelQuad(PTopC, 0.52f, 0.72f, 0.92f, 0.75f, C_Mint, C_Teal);
-            DrawTextEx(TEXT("RMUC 2027 // 光学战术界面"), PTopC.Map(0.5f, 0.80f), 8, false, C_Sage, 0);
+            DrawTextEx(FString::Printf(TEXT("%02d:%02d"), Sec / 60, Sec % 60), PTopC.Map(0.5f, 0.24f), 28, true, C_Ivory, 0);
+            DrawPanelQuad(PTopC, 0.06f, 0.67f, 0.30f, 0.70f, C_Verm, C_Gold);
+            DrawPanelQuad(PTopC, 0.30f, 0.67f, 0.52f, 0.70f, C_Gold, C_Mint);
+            DrawPanelQuad(PTopC, 0.52f, 0.67f, 0.94f, 0.70f, C_Mint, C_Teal);
+            DrawTextEx(FString::Printf(TEXT("%dG·C%d"), St.RedGold, St.RedTechCoreLevel), PTopC.Map(0.07f, 0.75f), 8, true, C_Verm);
+            DrawTextEx(TEXT("核心/金币"), PTopC.Map(0.50f, 0.76f), 7, false, C_Sage, 0);
+            DrawTextEx(FString::Printf(TEXT("C%d·%dG"), St.BlueTechCoreLevel, St.BlueGold), PTopC.Map(0.93f, 0.75f), 8, true, C_Teal, 1);
 
             if (Owner->PhaseSweepTimer > 0.01f)
             {
@@ -555,7 +565,11 @@ public:
 
         // =====================================================================
         // 02. CENTER 3D ASTROLABE RETICLE + FLOWING OVERHEAT + BALLISTIC CARD
+        //     (Hidden in Commander / Dart-Only mode so viewport stays unobstructed)
         // =====================================================================
+        const float EffectiveHit = FMath::Max(St.OwnHitFlash, Owner->SimHitFlash);
+        if (!St.bCommanderMode)
+        {
         const float RCX = CX + Owner->ShakeX * 0.5f * S;
         const float RCY = CY + Owner->ShakeY * 0.5f * S;
         const float Lock = Owner->LockBlend;
@@ -667,7 +681,6 @@ public:
                 PBal.Map(0.93f, 0.77f), 10, false, C_IvorySoft, 1);
         }
 
-        const float EffectiveHit = FMath::Max(St.OwnHitFlash, Owner->SimHitFlash);
         if (EffectiveHit > 0.02f)
         {
             const uint8 HA = static_cast<uint8>(FMath::Clamp(EffectiveHit * 245.0f, 30.0f, 245.0f));
@@ -685,10 +698,465 @@ public:
             DrawLineSeg(FVector2f(RCX + 13 * S, RCY + 13 * S), FVector2f(RCX + 5 * S, RCY + 5 * S), HC, 2.2f);
             DrawTextEx(FString::Printf(TEXT("-%d"), St.LastHitDamage), FVector2f(RCX + 20 * S, RCY - 16 * S), 16, true, C_GoldHi);
         }
+        } // end !St.bCommanderMode (Center Reticle)
 
         // =====================================================================
-        // 03. BOTTOM-LEFT 3D HOLOGRAPHIC CHASSIS & VITALS POD
+        // 03. BOTTOM-LEFT 3D HOLOGRAPHIC POD (Vehicle Vitals OR Rhine Commander Console)
         // =====================================================================
+        if (St.bCommanderMode)
+        {
+            const float CmdW = 508.0f * S, CmdH = 266.0f * S;
+            const FPanel3DTransform PCmd = {
+                28.0f * S + CmdW * 0.5f + RigShiftX * 0.65f - (1.0f - PanelBoot) * 75.0f * S,
+                H - 52.0f * S - CmdH * 0.5f + RigShiftY * 0.55f,
+                CmdW, CmdH, FMath::DegreesToRadians(-11.0f), FMath::DegreesToRadians(-3.5f), BootZSlide, 1400.0f * S
+            };
+            DrawTiltedGlassPanel(3, PCmd, 12.0f * S);
+            if (PanelAlphaMul > 0.25f)
+            {
+                const FColor TeamC = St.bFriendlyRed ? C_Verm : C_Teal;
+                DrawPanelQuad(PCmd, 0.025f, 0.025f, 0.975f, 0.042f, TeamC, C_Gold);
+                const FString Header = St.bDartOnlyMode
+                    ? FString::Printf(TEXT("飞镖专项测试终端  //  %s"), *St.CommanderCameraLabel)
+                    : FString::Printf(TEXT("%s 指挥手终端  //  %s"), St.bFriendlyRed ? TEXT("红方") : TEXT("蓝方"), *St.CommanderCameraLabel);
+                DrawTextEx(Header, PCmd.Map(0.035f, 0.062f), 10, true, C_GoldHi);
+                DrawTextEx(FString::Printf(TEXT("余弹 %d / 4"), St.CommanderDartsRemaining), PCmd.Map(0.965f, 0.062f), 10, true, C_Ivory, 1);
+
+                // Dart Launcher Optical Laser & Ballistics Well
+                const FVector2f DartWell[4] = { PCmd.Map(0.03f, 0.165f), PCmd.Map(0.97f, 0.165f), PCmd.Map(0.97f, 0.615f), PCmd.Map(0.03f, 0.615f) };
+                DrawSolidPoly(DartWell, 4, Col8(12, 16, 18, 120));
+                DrawPolyline(DartWell, 4, LinCol(244, 243, 235, 48), 1.0f, true);
+
+                DrawTextEx(FString::Printf(TEXT("闸门: %s"), *St.CommanderGateText), PCmd.Map(0.05f, 0.195f), 9, true, C_Ivory);
+                DrawTextEx(FString::Printf(TEXT("目标: %s"), *St.CommanderTargetText), PCmd.Map(0.95f, 0.195f), 9, true, C_GoldHi, 1);
+                DrawTextEx(FString::Printf(TEXT("激光/低分视觉 %s  |  斜距 %.1f m"), *St.CommanderLaserFilterText, St.CommanderLaserSlantM),
+                    PCmd.Map(0.05f, 0.285f), 8, false, C_MintHi);
+                DrawTextEx(FString::Printf(TEXT("偏航 %+.1f°  |  固定仰角 31.98°  |  初速 %.1f m/s"), St.CommanderDartYawDeg, St.CommanderDartSpeedMps),
+                    PCmd.Map(0.05f, 0.365f), 8, false, C_Sage);
+
+                // Dynamic Spring Pull Bar
+                const float PullPct = FMath::Clamp(St.CommanderDartPullPct, 0.0f, 1.0f);
+                DrawTextEx(FString::Printf(TEXT("弹簧拉距 %.0f%% (%.1fcm)"), PullPct * 100.0f, PullPct * 14.5f),
+                    PCmd.Map(0.05f, 0.445f), 8, true, C_Gold);
+                DrawPanelQuad(PCmd, 0.36f, 0.455f, 0.95f, 0.495f, Col8(244, 243, 235, 30), Col8(244, 243, 235, 30));
+                if (PullPct > 0.01f)
+                    DrawPanelQuad(PCmd, 0.36f, 0.455f, 0.36f + 0.59f * PullPct, 0.495f, C_Gold, C_Verm);
+
+                DrawTextEx(FString::Printf(TEXT("525nm 制导: %s   舵偏 %+.1f°   |   %s"),
+                    St.bCommanderGuidanceLocked ? TEXT("已锁定 (PN)") : TEXT("待命/搜寻"),
+                    St.CommanderRudderDeg, *St.CommanderLastShotText),
+                    PCmd.Map(0.05f, 0.530f), 8, false, St.bCommanderGuidanceLocked ? C_MintHi : C_IvorySoft);
+
+                // Friendly Team Spectate Roster (1-3) + Auto-Drone Reserved Slot
+                const FVector2f TeamWell[4] = { PCmd.Map(0.03f, 0.645f), PCmd.Map(0.97f, 0.645f), PCmd.Map(0.97f, 0.955f), PCmd.Map(0.03f, 0.955f) };
+                DrawSolidPoly(TeamWell, 4, Col8(12, 16, 18, 110));
+                DrawPolyline(TeamWell, 4, LinCol(244, 243, 235, 42), 1.0f, true);
+                if (St.bDartBlackoutActive)
+                {
+                    DrawTextEx(TEXT("己方编队遥测 // 飞镖干扰离线"), PCmd.Map(0.05f, 0.695f), 9, true, C_Crimson);
+                    DrawTextEx(FString::Printf(TEXT("敌我车辆血量隐藏中 (%.1fs)"), St.DartBlackoutRemainS), PCmd.Map(0.05f, 0.790f), 8, false, C_GoldHi);
+                }
+                else if (St.CommanderFriendlyRows.Num() > 0 && !St.bDartOnlyMode)
+                {
+                    DrawTextEx(TEXT("己方编队 [1-3 观战]"), PCmd.Map(0.05f, 0.660f), 8, true, TeamC);
+                    float RY = 0.728f;
+                    for (int32 I = 0; I < St.CommanderFriendlyRows.Num() && I < 3; ++I)
+                    {
+                        DrawTextEx(St.CommanderFriendlyRows[I], PCmd.Map(0.05f, RY), 8, false, C_Ivory);
+                        RY += 0.064f;
+                    }
+                    // Right half of TeamWell: 4 Autonomous Micro-Aerial Drones (4Wh Hangar Telemetry)
+                    if (St.CommanderAerialRows.Num() > 0)
+                    {
+                        DrawLineSeg(PCmd.Map(0.56f, 0.660f), PCmd.Map(0.56f, 0.900f), LinCol(244, 243, 235, 42), 1.0f);
+                        DrawTextEx(TEXT("微型机库 // 自动巡飞"),
+                            PCmd.Map(0.585f, 0.660f), 8, true, C_MintHi);
+                        for (int32 A = 0; A < St.CommanderAerialRows.Num() && A < 4; ++A)
+                        {
+                            const FRhine3DAerialDroneRow& DR = St.CommanderAerialRows[A];
+                            const float AX = (A % 2 == 0) ? 0.585f : 0.780f;
+                            const float AY = (A < 2) ? 0.732f : 0.808f;
+                            const FColor DCol = DR.bGrounded ? C_Crimson
+                                : (DR.bDiving ? C_GoldHi : (DR.bAirborne ? C_MintHi : C_IvorySoft));
+                            DrawTextEx(FString::Printf(TEXT("%s %s %.0f%%"), *DR.Code, *DR.StateText, DR.BatteryPct * 100.0f),
+                                PCmd.Map(AX, AY), 7, DR.bDiving, DCol);
+                        }
+                    }
+                }
+                else
+                {
+                    DrawTextEx(TEXT("纯飞镖测试模式 // 无限弹药与即时开闸已启用"), PCmd.Map(0.05f, 0.715f), 9, true, C_MintHi);
+                }
+                const int32 OwnTcLv = St.bFriendlyRed ? St.RedTechCoreLevel : St.BlueTechCoreLevel;
+                const int32 OwnTcRate = St.bFriendlyRed ? St.RedTechCoreCoinsPer10s : St.BlueTechCoreCoinsPer10s;
+                const int32 OwnCap = St.bFriendlyRed ? St.RedTeamLevelCap : St.BlueTeamLevelCap;
+                const int32 OwnDef = St.bFriendlyRed ? St.RedPermanentDefencePct : St.BluePermanentDefencePct;
+                DrawTextEx(FString::Printf(TEXT("科技核心 Lv.%d (+%dG/10s) · 等级上限 Lv.%d · 永久防 %d%%"),
+                    OwnTcLv, OwnTcRate, OwnCap, OwnDef),
+                    PCmd.Map(0.95f, 0.875f), 8, false, C_GoldHi, 1);
+            }
+
+            // Left-Middle 3D Optical Radar Tactical Array (strictly in full Commander mode, never Dart-Only)
+            if (!St.bDartOnlyMode)
+            {
+                const float RadW = 456.0f * S, RadH = 208.0f * S;
+                const FPanel3DTransform PRad = {
+                    28.0f * S + RadW * 0.5f + RigShiftX * 0.60f - (1.0f - PanelBoot) * 75.0f * S,
+                    H - 52.0f * S - CmdH - 14.0f * S - RadH * 0.5f + RigShiftY * 0.50f,
+                    RadW, RadH, FMath::DegreesToRadians(-10.5f), FMath::DegreesToRadians(-2.5f), BootZSlide, 1400.0f * S
+                };
+                DrawTiltedGlassPanel(-1, PRad, 10.0f * S, 0.94f);
+                if (PanelAlphaMul > 0.25f)
+                {
+                    const FColor TeamC = St.bFriendlyRed ? C_Verm : C_Teal;
+                    DrawPanelQuad(PRad, 0.025f, 0.028f, 0.975f, 0.048f, C_Gold, TeamC);
+                    DrawTextEx(FString::Printf(TEXT("%s 雷达战术阵列  //  游戏化视线扫描"),
+                        St.bFriendlyRed ? TEXT("红方") : TEXT("蓝方")),
+                        PRad.Map(0.04f, 0.072f), 9, true, C_GoldHi);
+                    const FString LinkTag = St.bFriendlyRadarSuppressed
+                        ? TEXT("被敌方干扰压制")
+                        : (St.bEnemyRadarSuppressed ? TEXT("已压制敌方雷达") : TEXT("信道正常"));
+                    const FColor LinkCol = St.bFriendlyRadarSuppressed ? C_Crimson
+                        : (St.bEnemyRadarSuppressed ? C_MintHi : C_Sage);
+                    DrawTextEx(LinkTag, PRad.Map(0.96f, 0.072f), 8, true, LinkCol, 1);
+
+                    // Per-Enemy Progress Bars P in [0, 150] with 100 & 120 threshold ticks
+                    const FVector2f ListWell[4] = {
+                        PRad.Map(0.03f, 0.20f), PRad.Map(0.97f, 0.20f),
+                        PRad.Map(0.97f, 0.72f), PRad.Map(0.03f, 0.72f)
+                    };
+                    DrawSolidPoly(ListWell, 4, Col8(12, 16, 18, 118));
+                    DrawPolyline(ListWell, 4, LinCol(244, 243, 235, 44), 1.0f, true);
+
+                    const int32 RowN = FMath::Min(3, St.RadarEnemyRows.Num());
+                    for (int32 R = 0; R < RowN; ++R)
+                    {
+                        const FRhine3DRadarTargetRow& Row = St.RadarEnemyRows[R];
+                        const float Y0 = 0.235f + R * 0.162f;
+                        const float Pct = FMath::Clamp(Row.Progress / 150.0f, 0.0f, 1.0f);
+                        const bool bLocked = Row.Progress >= 100.0f;
+                        DrawTextEx(Row.Code, PRad.Map(0.05f, Y0), 8, true, Row.bAlive ? C_Ivory : C_SageDark);
+
+                        // Gauge track [0.24 .. 0.73]
+                        const float GX0 = 0.24f, GX1 = 0.73f, GW = GX1 - GX0;
+                        DrawPanelQuad(PRad, GX0, Y0 + 0.025f, GX1, Y0 + 0.085f,
+                            Col8(244, 243, 235, 24), Col8(244, 243, 235, 24));
+                        if (Pct > 0.005f)
+                        {
+                            const FColor FillA = bLocked ? C_Gold : C_Sage;
+                            const FColor FillB = (Row.Progress >= 120.0f) ? C_Crimson : (bLocked ? C_GoldHi : C_Mint);
+                            DrawPanelQuad(PRad, GX0, Y0 + 0.025f, GX0 + GW * Pct, Y0 + 0.085f, FillA, FillB);
+                        }
+                        // Official threshold ticks at P=100 (15% vuln) and P=120 (20% vuln)
+                        const float T100 = GX0 + GW * (100.0f / 150.0f);
+                        const float T120 = GX0 + GW * (120.0f / 150.0f);
+                        DrawLineSeg(PRad.Map(T100, Y0 + 0.010f), PRad.Map(T100, Y0 + 0.100f), LinCol(240, 210, 168, 220), 1.4f);
+                        DrawLineSeg(PRad.Map(T120, Y0 + 0.010f), PRad.Map(T120, Y0 + 0.100f), LinCol(232, 72, 68, 220), 1.4f);
+
+                        FString StatusTxt;
+                        FColor StatusCol = C_Sage;
+                        if (!Row.bAlive)
+                        {
+                            StatusTxt = FString::Printf(TEXT("战亡 P%.0f"), Row.Progress);
+                            StatusCol = C_SageDark;
+                        }
+                        else if (Row.VulnPct > 0)
+                        {
+                            StatusTxt = FString::Printf(TEXT("P%.0f +%d%%易伤"), Row.Progress, Row.VulnPct);
+                            StatusCol = Row.VulnPct >= 30 ? C_Crimson : C_GoldHi;
+                        }
+                        else if (bLocked && St.bFriendlyRadarSuppressed)
+                        {
+                            StatusTxt = FString::Printf(TEXT("P%.0f 被压制"), Row.Progress);
+                            StatusCol = C_Crimson;
+                        }
+                        else
+                        {
+                            StatusTxt = FString::Printf(TEXT("P%.0f %s"), Row.Progress,
+                                Row.bVisibleLos ? TEXT("扫描中") : TEXT("盲区"));
+                            StatusCol = Row.bVisibleLos ? C_MintHi : C_Sage;
+                        }
+                        DrawTextEx(StatusTxt, PRad.Map(0.955f, Y0), 8, bLocked, StatusCol, 1);
+                    }
+                    if (RowN == 0)
+                    {
+                        DrawTextEx(TEXT("等待敌方单位进入战场..."), PRad.Map(0.5f, 0.42f), 8, false, C_Sage, 0);
+                    }
+
+                    // Bottom Action Strip: [V] Double Vulnerability (with explicit X/2 lifetime counter) + [J] EM Jammer / Decrypt
+                    const int32 RemQuota = FMath::Max(0, 2 - St.FriendlyRadarDoubleVulnUsed);
+                    FString DvTxt;
+                    FColor DvCol = C_IvorySoft;
+                    if (St.FriendlyRadarDoubleVulnActiveS > 0.0f)
+                    {
+                        DvTxt = FString::Printf(TEXT("[V] 双倍易伤 %.1fs (已用 %d/2)"),
+                            St.FriendlyRadarDoubleVulnActiveS, St.FriendlyRadarDoubleVulnUsed);
+                        DvCol = C_GoldHi;
+                    }
+                    else if (St.bFriendlyRadarDoubleVulnExhausted)
+                    {
+                        DvTxt = TEXT("[V] 双倍易伤已耗尽 (2/2)");
+                        DvCol = C_SageDark;
+                    }
+                    else if (St.FriendlyRadarDoubleVulnCharges > 0)
+                    {
+                        DvTxt = FString::Printf(TEXT("[V] 双倍易伤就绪 x%d (已用 %d/2)"),
+                            St.FriendlyRadarDoubleVulnCharges, St.FriendlyRadarDoubleVulnUsed);
+                        DvCol = C_MintHi;
+                    }
+                    else
+                    {
+                        DvTxt = FString::Printf(TEXT("[V] 双倍易伤 %.0f/60s (余 %d/2)"),
+                            St.FriendlyRadarDoubleVulnAccumS, RemQuota);
+                        DvCol = C_IvorySoft;
+                    }
+                    DrawTextEx(DvTxt, PRad.Map(0.04f, 0.775f), 8, true, DvCol);
+
+                    const bool bCanCounterDecrypt = St.EnemyRadarJammerLevel >= 1 &&
+                        (St.bFriendlyRadarSuppressed || St.EnemyRadarJammerLevel >= St.FriendlyRadarJammerLevel);
+                    FString JamTxt;
+                    FColor JamCol = C_IvorySoft;
+                    if (bCanCounterDecrypt)
+                    {
+                        if (St.FriendlyRadarCounterCooldownS > 0.0f)
+                        {
+                            JamTxt = FString::Printf(TEXT("[J] 破译冷却 %.0fs (Lv.%d vs %d)"),
+                                St.FriendlyRadarCounterCooldownS, St.FriendlyRadarJammerLevel, St.EnemyRadarJammerLevel);
+                            JamCol = C_Crimson;
+                        }
+                        else
+                        {
+                            JamTxt = FString::Printf(TEXT("[J] 破译反制敌 Lv.%d!"), St.EnemyRadarJammerLevel);
+                            JamCol = St.bFriendlyRadarSuppressed ? C_Crimson : C_GoldHi;
+                        }
+                    }
+                    else if (St.FriendlyRadarJammerCooldownS > 0.0f)
+                    {
+                        JamTxt = FString::Printf(TEXT("[J] 干扰波 Lv.%d/敌%d (%.0fs)"),
+                            St.FriendlyRadarJammerLevel, St.EnemyRadarJammerLevel, St.FriendlyRadarJammerCooldownS);
+                        JamCol = St.bEnemyRadarSuppressed ? C_MintHi : C_IvorySoft;
+                    }
+                    else
+                    {
+                        JamTxt = FString::Printf(TEXT("[J] 干扰波 Lv.%d/敌%d %s"),
+                            St.FriendlyRadarJammerLevel, St.EnemyRadarJammerLevel,
+                            St.FriendlyRadarJammerLevel < 3 ? TEXT("[升级]") : TEXT("[满级]"));
+                        JamCol = St.bEnemyRadarSuppressed ? C_MintHi : C_IvorySoft;
+                    }
+                    DrawTextEx(JamTxt, PRad.Map(0.96f, 0.775f), 8, true, JamCol, 1);
+
+                    DrawTextEx(TEXT("§5.7.4 游戏化多点视线雷达  |  敌方干扰时按 [J] 限时破译反超"),
+                        PRad.Map(0.5f, 0.885f), 7, false, C_Sage, 0);
+                }
+            }
+
+            // Sleek Optical Corner Brackets when viewing from the High Radar Platform ([4])
+            if (St.bCommanderRadarStandView && !St.bDecryptActive && PanelAlphaMul > 0.25f)
+            {
+                const float M = 66.0f * S, BLen = 28.0f * S;
+                const FLinearColor BCol = LinCol(240, 210, 168, 175);
+                DrawLineSeg(FVector2f(M, M + 74.0f * S), FVector2f(M + BLen, M + 74.0f * S), BCol, 1.8f);
+                DrawLineSeg(FVector2f(M, M + 74.0f * S), FVector2f(M, M + 74.0f * S + BLen), BCol, 1.8f);
+                DrawLineSeg(FVector2f(W - M, M + 74.0f * S), FVector2f(W - M - BLen, M + 74.0f * S), BCol, 1.8f);
+                DrawLineSeg(FVector2f(W - M, M + 74.0f * S), FVector2f(W - M, M + 74.0f * S + BLen), BCol, 1.8f);
+                DrawTextEx(TEXT("高台固定机位  //  右键拖拽微调视角  ·  滚轮光学变焦  ·  多点物理射线扫描"),
+                    FVector2f(CX, 126.0f * S), 8, true, C_GoldHi, 0);
+            }
+
+            // Center-Screen Rhine Lab 3D EM Decryption Modal (locks all other Commander operations while active)
+            if (St.bDecryptActive && PanelAlphaMul > 0.25f)
+            {
+                // Peripheral tactical focus veil
+                const FVector2f Veil[4] = { FVector2f(0, 0), FVector2f(W, 0), FVector2f(W, H), FVector2f(0, H) };
+                DrawSolidPoly(Veil, 4, Col8(8, 12, 14, 128));
+
+                const float DW = 572.0f * S, DH = 324.0f * S;
+                const float ErrShake = St.DecryptErrorFlashS > 0.0f
+                    ? FMath::Sin(T * 58.0f) * 6.0f * S * FMath::Min(1.0f, St.DecryptErrorFlashS * 2.5f) : 0.0f;
+                const FPanel3DTransform PDec = {
+                    CX + ErrShake, CY - 10.0f * S,
+                    DW, DH, 0.0f, FMath::DegreesToRadians(-2.5f), 0.0f, 1500.0f * S
+                };
+                DrawTiltedGlassPanel(-1, PDec, 14.0f * S, 0.98f);
+
+                const bool bUrgent = St.DecryptTimeRemainS <= 3.0f;
+                const FColor RailA = St.DecryptErrorFlashS > 0.0f ? C_Crimson : (bUrgent ? C_Crimson : C_Gold);
+                const FColor RailB = St.DecryptErrorFlashS > 0.0f ? C_Verm : C_MintHi;
+                DrawPanelQuad(PDec, 0.02f, 0.02f, 0.98f, 0.042f, RailA, RailB);
+
+                const TCHAR* StageLabel = St.DecryptStage == 1 ? TEXT("STAGE 1 · 初级干扰波")
+                    : (St.DecryptStage == 2 ? TEXT("STAGE 2 · 中级干扰波") : TEXT("STAGE 3 · 高压干扰波"));
+                const TCHAR* ModeLabel = St.DecryptMode == 0 ? TEXT("模式 I : 矢量序列锁")
+                    : (St.DecryptMode == 1 ? TEXT("模式 II : 相位共振锁") : TEXT("模式 III : 频谱配平锁"));
+                DrawTextEx(FString::Printf(TEXT("莱茵电磁密钥破译终端  //  %s"), StageLabel),
+                    PDec.Map(0.04f, 0.068f), 10, true, C_GoldHi);
+                DrawTextEx(TEXT("指挥权锁定"), PDec.Map(0.96f, 0.068f), 9, true, C_Crimson, 1);
+                DrawTextEx(ModeLabel, PDec.Map(0.04f, 0.145f), 9, true, C_MintHi);
+                DrawTextEx(FString::Printf(TEXT("倒计时 %.1fs"), St.DecryptTimeRemainS),
+                    PDec.Map(0.96f, 0.145f), 10, true, bUrgent ? C_Crimson : C_Ivory, 1);
+
+                // Countdown progress rail
+                const float TimeFrac = FMath::Clamp(St.DecryptTimeRemainS / FMath::Max(0.1f, St.DecryptTimeLimitS), 0.0f, 1.0f);
+                DrawPanelQuad(PDec, 0.04f, 0.222f, 0.96f, 0.248f, Col8(244, 243, 235, 28), Col8(244, 243, 235, 28));
+                if (TimeFrac > 0.005f)
+                {
+                    DrawPanelQuad(PDec, 0.04f, 0.222f, 0.04f + 0.92f * TimeFrac, 0.248f,
+                        bUrgent ? C_Crimson : C_Gold, bUrgent ? C_Verm : C_MintHi);
+                }
+
+                // Inner dark optical arena well
+                const FVector2f InnerWell[4] = {
+                    PDec.Map(0.04f, 0.285f), PDec.Map(0.96f, 0.285f),
+                    PDec.Map(0.96f, 0.825f), PDec.Map(0.04f, 0.825f)
+                };
+                DrawSolidPoly(InnerWell, 4, Col8(10, 14, 16, 175));
+                DrawPolyline(InnerWell, 4,
+                    St.DecryptErrorFlashS > 0.0f ? LinCol(232, 72, 68, 220) : LinCol(240, 210, 168, 86), 1.2f, true);
+
+                // Helper to draw crisp vector direction arrows (0=Up,1=Right,2=Down,3=Left)
+                auto DrawVecArrow = [&](const FVector2f& Ctr, float Rad, uint8 Dir, const FLinearColor& Col)
+                {
+                    const float Ang = (Dir == 0) ? (-PI * 0.5f) : (Dir == 1 ? 0.0f : (Dir == 2 ? (PI * 0.5f) : PI));
+                    const FVector2f Fwd(FMath::Cos(Ang), FMath::Sin(Ang));
+                    const FVector2f Perp(-Fwd.Y, Fwd.X);
+                    const FVector2f Tail = Ctr - Fwd * (Rad * 0.75f);
+                    const FVector2f Tip  = Ctr + Fwd * (Rad * 0.85f);
+                    const FVector2f WingL = Tip - Fwd * (Rad * 0.65f) + Perp * (Rad * 0.55f);
+                    const FVector2f WingR = Tip - Fwd * (Rad * 0.65f) - Perp * (Rad * 0.55f);
+                    DrawLineSeg(Tail, Tip, Col, 2.8f * S);
+                    DrawLineSeg(Tip, WingL, Col, 2.8f * S);
+                    DrawLineSeg(Tip, WingR, Col, 2.8f * S);
+                };
+
+                if (St.DecryptMode == 0) // Mode I: CipherSeq
+                {
+                    const int32 N = FMath::Clamp(St.DecryptSeqLen, 1, St.DecryptSeqArrows.Num());
+                    const float TileSpan = 0.84f / FMath::Max(4.0f, float(N));
+                    const float StartU = 0.5f - (N * TileSpan) * 0.5f;
+                    for (int32 K = 0; K < N; ++K)
+                    {
+                        const float U0 = StartU + K * TileSpan + 0.012f;
+                        const float U1 = StartU + (K + 1) * TileSpan - 0.012f;
+                        const bool bDone = K < St.DecryptSeqIndex;
+                        const bool bCur = K == St.DecryptSeqIndex;
+                        const bool bInv = K < St.DecryptSeqInverted.Num() && St.DecryptSeqInverted[K] != 0;
+                        const FVector2f Box[4] = { PDec.Map(U0, 0.42f), PDec.Map(U1, 0.42f), PDec.Map(U1, 0.68f), PDec.Map(U0, 0.68f) };
+                        const FColor FillC = bDone ? Col8(46, 128, 98, 125)
+                            : (bInv ? Col8(142, 32, 34, bCur ? 165 : 95) : (bCur ? Col8(126, 102, 58, 130) : Col8(24, 30, 34, 150)));
+                        const FLinearColor BorderC = bDone ? LinCol(138, 226, 192, 240)
+                            : (bInv ? LinCol(244, 88, 84, bCur ? 255 : 195) : (bCur ? LinCol(248, 222, 168, 255) : LinCol(169, 184, 182, 105)));
+                        DrawSolidPoly(Box, 4, FillC);
+                        DrawPolyline(Box, 4, BorderC, bCur ? 2.4f * S : 1.3f * S, true);
+                        const FVector2f Mid = PDec.Map(0.5f * (U0 + U1), 0.55f);
+                        DrawVecArrow(Mid, 16.0f * S, St.DecryptSeqArrows[K],
+                            bDone ? LinCol(138, 226, 192, 245) : (bInv ? LinCol(255, 196, 192, 255) : LinCol(244, 243, 235, 250)));
+                        if (bInv)
+                        {
+                            DrawTextEx(TEXT("逆向"), PDec.Map(0.5f * (U0 + U1), 0.34f), 8, true, C_Crimson, 0);
+                        }
+                    }
+                    const FString SeqTip = St.DecryptStage == 1
+                        ? TEXT("按顺序输入高亮方向键 [↑ ↓ ← →]")
+                        : (St.DecryptStage == 2
+                            ? TEXT("按顺序输入方向键  ·  红框 [逆向] 需按相反方向!")
+                            : TEXT("高压模式: 红框 [逆向] 按相反方向  ·  按错序列归零!"));
+                    DrawTextEx(SeqTip, PDec.Map(0.5f, 0.735f), 8, true, St.DecryptStage >= 2 ? C_GoldHi : C_IvorySoft, 0);
+                }
+                else if (St.DecryptMode == 1) // Mode II: PhaseSync
+                {
+                    // Layer lock indicators
+                    DrawTextEx(FString::Printf(TEXT("共振锁定进度: %d / %d 层"), St.DecryptPhaseLocked, St.DecryptPhaseNeeded),
+                        PDec.Map(0.5f, 0.335f), 9, true, C_GoldHi, 0);
+                    const float TrackU0 = 0.09f, TrackU1 = 0.91f, TrackW = TrackU1 - TrackU0;
+                    DrawPanelQuad(PDec, TrackU0, 0.485f, TrackU1, 0.615f, Col8(24, 32, 36, 190), Col8(24, 32, 36, 190));
+                    // Subtle sine reference wave inside oscilloscope track
+                    for (int32 Seg = 0; Seg < 36; ++Seg)
+                    {
+                        const float T0 = float(Seg) / 36.0f, T1 = float(Seg + 1) / 36.0f;
+                        const float V0 = 0.55f + 0.042f * FMath::Sin(T0 * 14.0f + T * 5.0f);
+                        const float V1 = 0.55f + 0.042f * FMath::Sin(T1 * 14.0f + T * 5.0f);
+                        DrawLineSeg(PDec.Map(TrackU0 + TrackW * T0, V0), PDec.Map(TrackU0 + TrackW * T1, V1),
+                            LinCol(94, 188, 200, 92), 1.2f);
+                    }
+                    // Glowing mint target window
+                    const float WinL = FMath::Clamp(St.DecryptPhaseWinCenter - St.DecryptPhaseWinWidth * 0.5f, 0.0f, 1.0f);
+                    const float WinR = FMath::Clamp(St.DecryptPhaseWinCenter + St.DecryptPhaseWinWidth * 0.5f, 0.0f, 1.0f);
+                    const float WU0 = TrackU0 + TrackW * WinL, WU1 = TrackU0 + TrackW * WinR;
+                    DrawPanelQuad(PDec, WU0, 0.465f, WU1, 0.635f, Col8(54, 184, 138, 125), Col8(102, 232, 186, 145));
+                    DrawLineSeg(PDec.Map(WU0, 0.465f), PDec.Map(WU0, 0.635f), LinCol(138, 226, 192, 250), 2.0f);
+                    DrawLineSeg(PDec.Map(WU1, 0.465f), PDec.Map(WU1, 0.635f), LinCol(138, 226, 192, 250), 2.0f);
+
+                    // Sweeping champagne-gold cursor needle
+                    const float CurU = TrackU0 + TrackW * FMath::Clamp(St.DecryptPhaseCursor, 0.0f, 1.0f);
+                    const bool bInsideWin = FMath::Abs(St.DecryptPhaseCursor - St.DecryptPhaseWinCenter) <= St.DecryptPhaseWinWidth * 0.5f;
+                    DrawLineSeg(PDec.Map(CurU, 0.435f), PDec.Map(CurU, 0.665f),
+                        bInsideWin ? LinCol(255, 245, 196, 255) : LinCol(240, 210, 168, 245), 3.4f * S);
+
+                    const FString PhaseTip = St.DecryptStage >= 3
+                        ? TEXT("游标进入绿区时按 [SPACE] 锁定  ·  高压模式按偏回退 1 层!")
+                        : TEXT("游标进入绿色共振区时按 [SPACE / ENTER] 锁定该层");
+                    DrawTextEx(PhaseTip, PDec.Map(0.5f, 0.725f), 8, true, bInsideWin ? C_MintHi : C_IvorySoft, 0);
+                }
+                else // Mode III: FreqMatrix
+                {
+                    const int32 Cnt = FMath::Clamp(St.DecryptFreqCount, 1, St.DecryptFreqCurrent.Num());
+                    const int32 MaxLv = FMath::Max(2, St.DecryptFreqMaxLevel);
+                    const float ColSpan = 0.72f / float(Cnt);
+                    const float StartU = 0.5f - (Cnt * ColSpan) * 0.5f;
+                    for (int32 C = 0; C < Cnt; ++C)
+                    {
+                        const float MidU = StartU + (C + 0.5f) * ColSpan;
+                        const float BarW = ColSpan * 0.42f;
+                        const bool bSel = (C == St.DecryptFreqSelected);
+                        const bool bInv = C < St.DecryptFreqInverted.Num() && St.DecryptFreqInverted[C] != 0;
+                        const int32 CurV = St.DecryptFreqCurrent[C];
+                        const int32 TgtV = C < St.DecryptFreqTarget.Num() ? St.DecryptFreqTarget[C] : 1;
+                        const bool bMatch = (CurV == TgtV);
+
+                        const float TopV = 0.38f, BotV = 0.70f, SpanV = BotV - TopV;
+                        const FVector2f ColBox[4] = {
+                            PDec.Map(MidU - BarW * 0.5f, TopV), PDec.Map(MidU + BarW * 0.5f, TopV),
+                            PDec.Map(MidU + BarW * 0.5f, BotV), PDec.Map(MidU - BarW * 0.5f, BotV)
+                        };
+                        DrawSolidPoly(ColBox, 4, Col8(20, 26, 30, 185));
+                        DrawPolyline(ColBox, 4,
+                            bSel ? LinCol(248, 222, 168, 255) : (bMatch ? LinCol(110, 224, 178, 210) : LinCol(169, 184, 182, 95)),
+                            bSel ? 2.4f * S : 1.2f * S, true);
+
+                        const float FillFrac = float(CurV) / float(MaxLv);
+                        const float FillTopV = BotV - SpanV * FillFrac;
+                        DrawPanelQuad(PDec, MidU - BarW * 0.42f, FillTopV, MidU + BarW * 0.42f, BotV,
+                            bMatch ? C_Mint : (bInv ? C_Crimson : C_Teal),
+                            bMatch ? C_MintHi : (bSel ? C_Gold : C_Sage));
+
+                        // Target gold hairline marker
+                        const float TgtFrac = float(TgtV) / float(MaxLv);
+                        const float TgtLineV = BotV - SpanV * TgtFrac;
+                        DrawLineSeg(PDec.Map(MidU - BarW * 0.72f, TgtLineV), PDec.Map(MidU + BarW * 0.72f, TgtLineV),
+                            bMatch ? LinCol(138, 226, 192, 255) : LinCol(248, 222, 168, 250), 2.4f * S);
+
+                        if (bInv)
+                        {
+                            DrawTextEx(TEXT("反相"), PDec.Map(MidU, 0.315f), 8, true, C_Crimson, 0);
+                        }
+                        DrawTextEx(FString::Printf(TEXT("CH%d %d/%d"), C + 1, CurV, TgtV),
+                            PDec.Map(MidU, 0.722f), 8, bSel, bMatch ? C_MintHi : (bSel ? C_GoldHi : C_IvorySoft), 0);
+                    }
+                    const FString FreqTip = St.bDecryptFreqRequiresConfirm
+                        ? (St.bDecryptFreqAllAligned
+                            ? TEXT("全部频段已对齐! 立即按 [SPACE] 确认锁频!")
+                            : TEXT("[←/→] 选通道  [↑/↓] 调频率 ([反相]上下颠倒)  ·  齐平后按 [SPACE] 确认"))
+                        : TEXT("[←/→] 切换通道  [↑/↓] 调节频率对齐金色目标线 ([反相]上下颠倒)");
+                    DrawTextEx(FreqTip, PDec.Map(0.5f, 0.772f), 8, true,
+                        St.bDecryptFreqAllAligned ? C_MintHi : C_GoldHi, 0);
+                }
+
+                DrawTextEx(TEXT("[↑ ↓ ← →] / [SPACE] 破译操作   ·   其余指挥操作已锁定   ·   [ESC] 放弃破译"),
+                    PDec.Map(0.5f, 0.880f), 8, true, C_Sage, 0);
+            }
+        }
+        else
+        {
         const float PodW = 424.0f * S, PodH = 180.0f * S;
         const FPanel3DTransform PVit = {
             28.0f * S + PodW * 0.5f + RigShiftX * 0.65f - (1.0f - PanelBoot) * 75.0f * S,
@@ -736,7 +1204,7 @@ public:
                 PVit.Map(0.045f, 0.10f), 8, true, bGyroOn ? C_GoldHi : C_Sage);
 
             const bool bInfantry = St.OwnRobotNumber == 3 || St.OwnRobotNumber == 4;
-            DrawTextEx(bInfantry ? FString::Printf(TEXT("%02d号 步兵  Lv.%d"), St.OwnRobotNumber, St.OwnLevel)
+            DrawTextEx(bInfantry ? FString::Printf(TEXT("%02d号 步兵  Lv.%d/%d"), St.OwnRobotNumber, St.OwnLevel, St.OwnTeamLevelCap)
                     : FString(TEXT("07号 // 哨兵S7")), PVit.Map(0.39f, 0.08f), 8, false, C_Sage);
             DrawTextEx(bInfantry ? FString::Printf(TEXT("经验 %.1f"), St.OwnExperienceTenths / 10.)
                     : FString(St.bFriendlyRed ? TEXT("红方 S7") : TEXT("蓝方 S7")),
@@ -791,6 +1259,7 @@ public:
                 DrawTextEx(Mods[I], PVit.Map((U0 + U1) * 0.5f, 0.815f), 7, true, C_Ivory, 0);
             }
         }
+        } // end !St.bCommanderMode (Bottom-Left Vitals)
 
         // =====================================================================
         // 04. BOTTOM-RIGHT HIGH-RES ARCHITECTURAL RMUC2027 3D/2D TACTICAL MINIMAP
@@ -812,6 +1281,27 @@ public:
             DrawSolidPoly(MWell, 4, Col8(10, 14, 16, 175));
             DrawPolyline(MWell, 4, LinCol(244, 243, 235, 56), 1.0f, true);
 
+            const bool bMapOfflineOverheat = !St.bCommanderMode && St.bFpvVideoCut;
+            if (St.bDartBlackoutActive || bMapOfflineOverheat)
+            {
+                DrawTextEx(TEXT("MAP OFFLINE // 地图信号离线"), PMap.Map(0.5f, 0.39f), 11, true, C_Crimson, 0);
+                if (St.bDartBlackoutActive)
+                {
+                    DrawTextEx(FString::Printf(TEXT("敌方飞镖干扰 — 剩余 %.1f 秒恢复"), St.DartBlackoutRemainS),
+                        PMap.Map(0.5f, 0.54f), 9, false, C_GoldHi, 0);
+                    DrawTextEx(TEXT("敌我车辆血量与实时定位暂时隐藏"), PMap.Map(0.5f, 0.67f), 8, false, C_SageDark, 0);
+                }
+                else
+                {
+                    DrawTextEx(St.bOverheatMatchLocked
+                        ? TEXT("枪口严重超热 — 本局发射机构永久锁定")
+                        : FString::Printf(TEXT("枪口热量超限 — 冷却至 0 后恢复 (当前 %.0f%%)"), St.BarrelHeatPct * 100.0f),
+                        PMap.Map(0.5f, 0.54f), 9, false, C_GoldHi, 0);
+                    DrawTextEx(TEXT("第一视角图传与战术小地图暂时下线"), PMap.Map(0.5f, 0.67f), 8, false, C_SageDark, 0);
+                }
+            }
+            else
+            {
             // Project the REAL high-resolution architectural RMUC2027 blueprint onto a 14x8 subdivided 3D floor mesh!
             // Pull MDist back in 3D tilted mode so the closer bottom corners stay 100% inside the glass well frame.
             const float Tilt = Owner->MapTiltRad;
@@ -982,15 +1472,49 @@ public:
                 }
                 if (Tilt > 0.08f) DrawLineSeg(P0, P1, FLinearColor::FromSRGBColor(PCol), 1.3f);
                 const float PinR = (Pin.bIsSelf ? 8.2f : 6.8f) * S;
+                if (Pin.bRadarMarked)
+                {
+                    const float LockPulse = 0.5f + 0.5f * FMath::Sin(T * 7.5f + I * 1.3f);
+                    const float LockR = PinR + (2.6f + LockPulse * 2.4f) * S;
+                    const FColor LockCol = Pin.RadarVulnPct >= 30 ? C_Crimson : C_GoldHi;
+                    DrawArcStrip(P1, LockR - 1.3f * S, LockR, 0.0f, 360.0f, LockCol, LockCol, 18);
+                }
+                else if (Pin.bRadarFriendlyTagged && !Pin.bIsSelf)
+                {
+                    DrawArcStrip(P1, PinR + 1.4f * S, PinR + 2.4f * S, 0.0f, 360.0f, C_Mint, C_Mint, 16);
+                }
                 DrawArcStrip(P1, 0.0f, PinR + 1.5f * S, 0.0f, 360.0f, Col8(14, 17, 16, 220), Col8(14, 17, 16, 220), 16);
                 DrawArcStrip(P1, 0.0f, PinR, 0.0f, 360.0f, PCol, PCol, 16);
                 if (Pin.bIsSelf) DrawArcStrip(P1, PinR + 0.5f * S, PinR + 2.0f * S, 0.0f, 360.0f, C_GoldHi, C_GoldHi, 16);
                 DrawTextEx(Pin.Label, FVector2f(P1.X, P1.Y - 6.0f * S), 8, true, C_Ivory, 0);
+                if (Pin.bRadarMarked && Pin.RadarVulnPct > 0)
+                {
+                    DrawTextEx(FString::Printf(TEXT("+%d%%"), Pin.RadarVulnPct),
+                        FVector2f(P1.X, P1.Y - PinR - 11.0f * S), 7, true,
+                        Pin.RadarVulnPct >= 30 ? C_Crimson : C_GoldHi, 0);
+                }
+            }
+
+            // 4F. Airborne Micro-Aerial Drone Diamonds (elevated above ground pins on 3D minimap)
+            for (const FRhine3DAerialMapPin& AP : St.AerialMapPins)
+            {
+                const FVector2f GroundP = ProjMap(AP.ArenaX, AP.ArenaY, 0.06f);
+                const FVector2f AirP = ProjMap(AP.ArenaX, AP.ArenaY, 0.45f + (Tilt / 0.56f) * 1.45f);
+                const FColor DCol = AP.bDiving ? C_GoldHi : (AP.bIsRed ? C_Verm : C_Teal);
+                DrawLineSeg(GroundP, AirP, LinCol(DCol.R, DCol.G, DCol.B, 130), 1.0f);
+                const float DR = (AP.bDiving ? 5.8f : 4.6f) * S;
+                const FVector2f Dia[4] = {
+                    FVector2f(AirP.X, AirP.Y - DR), FVector2f(AirP.X + DR, AirP.Y),
+                    FVector2f(AirP.X, AirP.Y + DR), FVector2f(AirP.X - DR, AirP.Y)
+                };
+                DrawSolidPoly(Dia, 4, DCol);
+                DrawPolyline(Dia, 4, LinCol(244, 243, 235, 225), 1.1f, true);
             }
 
             DrawTextEx(TEXT("RMUC 2027 真实场地  28m x 16m"), PMap.Map(0.032f, 0.922f), 7, false, C_Sage);
             DrawTextEx(FString::Printf(TEXT("扫描 %03d°"), FMath::RoundToInt(FMath::RadiansToDegrees(Ra))),
                 PMap.Map(0.968f, 0.922f), 8, false, C_GoldHi, 1);
+            } // end !St.bDartBlackoutActive
         }
 
         // =====================================================================
@@ -1084,14 +1608,40 @@ public:
             }
         }
 
-        // Bottom-Center 4 Standard Buff Chips
+        // Bottom-Center: Commander Hotkey Glass Bar OR Standard 4 Vehicle Buff Chips
+        const float BChipW = 90.0f * S, BChipH = 44.0f * S, BGap = 8.0f * S;
+        if (St.bCommanderMode)
+        {
+            const float BarW = St.bDartOnlyMode ? 540.0f * S : 716.0f * S, BarH = 34.0f * S;
+            const FPanel3DTransform PBar = {
+                CX + RigShiftX * 0.35f, H - 52.0f * S - BarH * 0.5f + RigShiftY * 0.25f,
+                BarW, BarH, 0.0f, FMath::DegreesToRadians(-5.0f), BootZSlide * 0.6f, 1400.0f * S
+            };
+            DrawTiltedGlassPanel(7, PBar, 8.0f * S);
+            if (PanelAlphaMul > 0.25f)
+            {
+                const FString Hint = St.bDartOnlyMode
+                    ? TEXT("[K/Space] 开闸发射  [Shift+K] 切目标  [L] 托盘  [0] 俯视  [F8] 换边")
+                    : TEXT("[0] 俯视  [1-3] 观战  [4] 雷达高台  [V] 双倍易伤  [J] 干扰/破译  [K/Space] 飞镖");
+                DrawTextEx(Hint, PBar.Map(0.5f, 0.30f), 8, true, C_Ivory, 0);
+            }
+        }
+        else
+        {
         const TCHAR* BuffCodes[4] = { TEXT("回血"), TEXT("防御"), TEXT("冷却"), TEXT("机关") };
-        const TCHAR* BuffSubs[4]  = { TEXT("+10%/s"), TEXT("-50% 减伤"), TEXT("冷却加速"), TEXT("能量增益") };
+        const FString HealSub = St.BuffRecoveryPct > 0
+            ? FString::Printf(TEXT("+%d%%/s"), St.BuffRecoveryPct) : FString(TEXT("回血待命"));
+        const FString ArmorSub = St.BuffDefencePct > 0
+            ? FString::Printf(TEXT("-%d%% 减伤"), St.BuffDefencePct) : FString(TEXT("防御待命"));
+        const FString CoolSub = St.BuffCoolingMult > 1.05f
+            ? FString::Printf(TEXT("%.1fx 冷却"), St.BuffCoolingMult)
+            : (St.FortressCoolingBonus > 0 ? FString::Printf(TEXT("+%d 冷却"), St.FortressCoolingBonus) : FString(TEXT("冷却待命")));
+        const FString PowerSub = St.bBuffPower ? TEXT("机关激活") : TEXT("能量增益");
+        const FString BuffSubs[4] = { HealSub, ArmorSub, CoolSub, PowerSub };
         const bool BuffOn[4] = {
             St.bBuffHeal || Owner->bSimBuffBoost, St.bBuffArmor || Owner->bSimBuffBoost,
             St.bBuffCooling, St.bBuffPower || Owner->bSimBuffBoost
         };
-        const float BChipW = 90.0f * S, BChipH = 44.0f * S, BGap = 8.0f * S;
         const float RackW = 4 * BChipW + 3 * BGap;
         if (BlurBounds && PanelAlphaMul > 0.25f)
         {
@@ -1125,44 +1675,116 @@ public:
             }
         }
 
-        // Live Gain-Zone Status Telemetry Pill directly above the 4 Buff Chips
-        if (!St.ZoneStatusText.IsEmpty() && PanelAlphaMul > 0.25f)
+        // Stacked Rhine Lab 3D Status Pills directly above the 4 Buff Chips (strictly hidden in Commander mode!)
+        float PillStackY = H - 54.0f * S - BChipH - 22.0f * S + RigShiftY * 0.35f;
+        auto DrawRhineStatusPill = [&](const FString& Label, const FLinearColor& AccentLin, const FColor& TextCol)
         {
-            const float ZW = 384.0f * S, ZH = 24.0f * S;
+            const float ZW = 408.0f * S, ZH = 24.0f * S;
             const FPanel3DTransform PZone = {
-                CX + RigShiftX * 0.4f, H - 54.0f * S - BChipH - 22.0f * S + RigShiftY * 0.35f,
+                CX + RigShiftX * 0.4f, PillStackY,
                 ZW, ZH, 0.0f, FMath::DegreesToRadians(-5.0f), BootZSlide * 0.5f, 1400.0f * S
             };
             DrawTiltedGlassPanel(-1, PZone, 5.0f * S, 0.90f);
-            const FLinearColor Accent = St.bZoneStatusLocked ? LinCol(238, 126, 62, 235) : LinCol(88, 184, 148, 240);
-            DrawLineSeg(PZone.Map(0.0f, 0.0f), PZone.Map(0.0f, 1.0f), Accent, 2.5f * S);
-            DrawLineSeg(PZone.Map(0.0f, 0.0f), PZone.Map(0.95f, 0.0f), Accent, 1.2f);
-            DrawTextEx(St.ZoneStatusText, PZone.Map(0.5f, 0.24f), 8, true,
-                St.bZoneStatusLocked ? C_GoldHi : C_Mint, 0);
-        }
+            DrawLineSeg(PZone.Map(0.0f, 0.0f), PZone.Map(0.0f, 1.0f), AccentLin, 2.5f * S);
+            DrawLineSeg(PZone.Map(0.0f, 0.0f), PZone.Map(0.95f, 0.0f), AccentLin, 1.2f);
+            DrawTextEx(Label, PZone.Map(0.5f, 0.24f), 8, true, TextCol, 0);
+            PillStackY -= 28.0f * S;
+        };
 
-        // RMUC 2027 V1.0.0 Penalty & Respawn Overlays (FPV Video Cut / Overpower 5s / Overspeed / Dynamic Respawn)
         if (PanelAlphaMul > 0.25f)
         {
-            // 1) Overheat FPV Video Feed Cut (§5.1.3)
-            const FColor C_AlertRed = Col8(245, 82, 72, 255);
-            if (St.bFpvVideoCut)
+            if (!St.ZoneStatusText.IsEmpty())
             {
-                const FVector2f FullQ[4] = { FVector2f(0.0f, 0.0f), FVector2f(W, 0.0f), FVector2f(W, H), FVector2f(0.0f, H) };
-                DrawSolidPoly(FullQ, 4, Col8(10, 13, 14, 224));
-                const float ScanOffset = FMath::Fmod(T * 120.0f, 16.0f * S);
-                for (float SY = ScanOffset; SY < H; SY += 16.0f * S)
-                {
-                    DrawLineSeg(FVector2f(0.0f, SY), FVector2f(W, SY), LinCol(245, 82, 72, 28), 1.0f);
-                }
-                const FPanel3DTransform PCut = { CX, CY - 10.0f * S, 480.0f * S, 76.0f * S, 0.0f, 0.0f, 0.0f, 1400.0f * S };
-                DrawTiltedGlassPanel(-1, PCut, 8.0f * S, 1.0f);
-                DrawLineSeg(PCut.Map(0.0f, 0.0f), PCut.Map(1.0f, 0.0f), LinCol(245, 82, 72, 250), 2.4f * S);
-                DrawTextEx(TEXT("第一视角图传已断开 // 枪口热量超限"), PCut.Map(0.5f, 0.22f), 11, true, C_AlertRed, 0);
+                DrawRhineStatusPill(St.ZoneStatusText,
+                    St.bZoneStatusLocked ? LinCol(238, 126, 62, 235) : LinCol(88, 184, 148, 240),
+                    St.bZoneStatusLocked ? C_GoldHi : C_Mint);
+            }
+            if (!St.TraversalBuffText.IsEmpty())
+            {
+                DrawRhineStatusPill(St.TraversalBuffText,
+                    St.bTraversalStacked ? LinCol(240, 210, 168, 248)
+                        : (St.bTraversalCooling ? LinCol(94, 188, 200, 242) : LinCol(88, 184, 148, 240)),
+                    St.bTraversalStacked ? C_GoldHi : (St.bTraversalCooling ? C_Teal : C_MintHi));
+            }
+            if (St.bRemoteHealPending)
+            {
+                DrawRhineStatusPill(
+                    FString::Printf(TEXT("远程回血生效倒计时  //  剩余 %.1fs (+60%% 血量 · 战亡取消不退币)"), St.RemoteHealRemainS),
+                    LinCol(138, 226, 192, 245), C_MintHi);
+            }
+            else if (St.bOwnAlive && St.OwnHp < St.OwnMaxHp)
+            {
+                DrawRhineStatusPill(
+                    FString::Printf(TEXT("[H] 远程回血 (-%dG -> 6s后 +60%%)  //  %s"),
+                        St.RemoteHealCost, St.bRemoteHealAvailable ? TEXT("脱战就绪") : TEXT("需脱战6秒/金币充足")),
+                    St.bRemoteHealAvailable ? LinCol(88, 184, 148, 215) : LinCol(169, 184, 182, 140),
+                    St.bRemoteHealAvailable ? C_Mint : C_Sage);
+            }
+            if (St.OwnRadarVulnPct > 0)
+            {
+                DrawRhineStatusPill(
+                    FString::Printf(TEXT("敌方雷达锁定  //  承受 +%d%% 雷达易伤 (躲入高地/隧道盲区脱锁)"), St.OwnRadarVulnPct),
+                    St.OwnRadarVulnPct >= 30 ? LinCol(232, 72, 68, 248) : LinCol(238, 126, 62, 240),
+                    St.OwnRadarVulnPct >= 30 ? C_Crimson : C_GoldHi);
+            }
+            else if (St.OwnEnemyRadarMarkProgress >= 100.0f && St.bEnemyRadarSuppressed)
+            {
+                DrawRhineStatusPill(
+                    TEXT("敌方雷达锁定  //  己方电磁干扰波压制中 (0% 易伤)"),
+                    LinCol(88, 184, 148, 235), C_MintHi);
+            }
+            if (St.FriendlyRadarDoubleVulnActiveS > 0.0f)
+            {
+                DrawRhineStatusPill(
+                    FString::Printf(TEXT("己方雷达双倍易伤生效中  //  剩余 %.1fs (已标记敌车易伤翻倍)"), St.FriendlyRadarDoubleVulnActiveS),
+                    LinCol(240, 210, 168, 248), C_GoldHi);
+            }
+            else if (St.EnemyRadarDoubleVulnActiveS > 0.0f && !St.bEnemyRadarSuppressed)
+            {
+                DrawRhineStatusPill(
+                    FString::Printf(TEXT("警告: 敌方双倍易伤激活  //  剩余 %.1fs"), St.EnemyRadarDoubleVulnActiveS),
+                    LinCol(232, 72, 68, 245), C_Crimson);
+            }
+        }
+        } // end !St.bCommanderMode (Buff Chips & Zone/Traversal/RemoteHeal Pills)
+
+        // RMUC 2027 V1.0.0 Penalty & Respawn Overlays (Dart Blackout / Overheat FPV Video Cut / Overpower / Overspeed / Dynamic Respawn)
+        if (PanelAlphaMul > 0.25f && St.bDartBlackoutActive)
+        {
+            const bool bOwnOutpostDown = St.bFriendlyRed ? (St.RedOutpost.Hp <= 0) : (St.BlueOutpost.Hp <= 0);
+            if (St.bCommanderRadarStandView)
+            {
+                DrawTextEx(FString::Printf(TEXT("选手端图传受飞镖干扰 (%.1fs) · 战术沙盘/血量离线  //  场外雷达高台独立光学正常"), St.DartBlackoutRemainS),
+                    FVector2f(CX, 150.0f * S), 8, true, C_GoldHi, 0);
+            }
+            else
+            {
+                const FPanel3DTransform PBlk = { CX, CY - 12.0f * S, 520.0f * S, 86.0f * S, 0.0f, 0.0f, 0.0f, 1400.0f * S };
+                DrawTiltedGlassPanel(-1, PBlk, 10.0f * S, 1.0f);
+                DrawPanelQuad(PBlk, 0.02f, 0.02f, 0.98f, 0.055f, C_Crimson, C_Gold);
+                DrawTextEx(bOwnOutpostDown
+                    ? (St.bCommanderMode ? TEXT("前哨站已被击毁  //  指挥手图传断联") : TEXT("前哨站已被击毁  //  操作手图传断联"))
+                    : (St.bCommanderMode ? TEXT("己方遭飞镖命中  //  指挥手图传断联") : TEXT("己方遭飞镖命中  //  操作手图传断联")),
+                    PBlk.Map(0.5f, 0.20f), 12, true, C_Crimson, 0);
+                DrawTextEx(FString::Printf(TEXT("战术沙盘已离线 · 敌我车辆血量隐藏中 · 预计 %.1f 秒后恢复"), St.DartBlackoutRemainS),
+                    PBlk.Map(0.5f, 0.58f), 9, false, C_IvorySoft, 0);
+            }
+        }
+
+        if (PanelAlphaMul > 0.25f && !St.bCommanderMode)
+        {
+            // 1) Overheat FPV Video Feed Cut (§5.1.3) — matching Commander TV-snow + Rhine Lab card + offline map + masked HP
+            const FColor C_AlertRed = Col8(245, 82, 72, 255);
+            if (St.bFpvVideoCut && !St.bDartBlackoutActive)
+            {
+                const FPanel3DTransform PCut = { CX, CY - 12.0f * S, 520.0f * S, 86.0f * S, 0.0f, 0.0f, 0.0f, 1400.0f * S };
+                DrawTiltedGlassPanel(-1, PCut, 10.0f * S, 1.0f);
+                DrawPanelQuad(PCut, 0.02f, 0.02f, 0.98f, 0.055f, C_Crimson, C_Gold);
+                DrawTextEx(TEXT("枪口热量超限  //  第一视角图传断联"), PCut.Map(0.5f, 0.20f), 12, true, C_Crimson, 0);
                 DrawTextEx(St.bOverheatMatchLocked
-                    ? TEXT("严重超热 (+100) — 本局永久锁定发射机构")
-                    : FString::Printf(TEXT("发射机构已锁定 — 冷却至 0 后自动恢复 (当前 %.0f%%)"), St.BarrelHeatPct * 100.0f),
-                    PCut.Map(0.5f, 0.58f), 9, false, C_Ivory, 0);
+                    ? TEXT("严重超热 (+100) · 本局永久锁定发射机构 · 战术沙盘已离线")
+                    : FString::Printf(TEXT("战术沙盘已离线 · 敌我车辆血量隐藏中 · 冷却至 0 后恢复 (当前 %.0f%%)"), St.BarrelHeatPct * 100.0f),
+                    PCut.Map(0.5f, 0.58f), 9, false, C_IvorySoft, 0);
             }
 
             // 2) Overpower 5s Chassis Cut (§5.1.4) or Overspeed Lock (Table 5-3)
@@ -1234,7 +1856,7 @@ public:
         DrawSolidPoly(BarQ, 4, C_Ivory);
         if (FMath::Fmod(T, 1.0f) < 0.55f) DrawTextEx(TEXT("|"), FVector2f(235 * S, FootY - 1 * S), 10, true, C_GoldHi);
 
-        DrawTextEx(FString::Printf(TEXT("帧率 %d  //  偏航 %+.1f°  //  俯仰 %+.1f°  //  [F10] 控制台  //  [F11] 切换UI"),
+        DrawTextEx(FString::Printf(TEXT("帧率 %d  //  偏航 %+.1f°  //  俯仰 %+.1f°  //  [F11] 切换UI"),
             FMath::RoundToInt(Owner->FpsSmooth),
             FMath::RadiansToDegrees(St.GimbalYawRad),
             FMath::RadiansToDegrees(St.GimbalPitchRad)),
@@ -1309,84 +1931,11 @@ public:
             BlurWidgets.Add(Blur);
         }
 
-        auto MakeConsoleBtn = [&](const FText& Label, TFunction<void()> OnClick) -> TSharedRef<SWidget>
-        {
-            return SNew(SButton)
-                .ButtonColorAndOpacity(FLinearColor(0.08f, 0.11f, 0.12f, 0.88f))
-                .ContentPadding(FMargin(8.0f, 4.0f))
-                .OnClicked_Lambda([OnClick]() { OnClick(); return FReply::Handled(); })
-                [
-                    SNew(STextBlock)
-                    .Text(Label)
-                    .Font(Rhine3DInternal::MakeRhineFont(9, false))
-                    .ColorAndOpacity(FLinearColor(0.98f, 0.98f, 0.96f, 1.0f))
-                ];
-        };
-
         ChildSlot
         [
             SNew(SOverlay)
             + SOverlay::Slot() [ BlurCanvas ]
             + SOverlay::Slot() [ SNew(SRhine3DHudCanvasLayer, Owner, &BlurBounds) ]
-            + SOverlay::Slot()
-            .HAlign(HAlign_Left)
-            .VAlign(VAlign_Top)
-            .Padding(FMargin(28.0f, 144.0f, 0.0f, 0.0f))
-            [
-                SNew(SBox)
-                .WidthOverride(244.0f)
-                [
-                    SNew(SBorder)
-                    .BorderImage(FCoreStyle::Get().GetBrush("WhiteBrush"))
-                    .BorderBackgroundColor(FLinearColor(0.04f, 0.055f, 0.06f, 0.84f))
-                    .Padding(FMargin(8.0f, 6.0f))
-                    [
-                        SNew(SVerticalBox)
-                        + SVerticalBox::Slot().AutoHeight()
-                        [
-                            SNew(SButton)
-                            .ButtonColorAndOpacity(FLinearColor(0.10f, 0.13f, 0.14f, 0.85f))
-                            .ContentPadding(FMargin(6.0f, 3.0f))
-                            .OnClicked_Lambda([this]() { if (Owner) Owner->ToggleTestConsoleExpanded(); return FReply::Handled(); })
-                            [
-                                SNew(STextBlock)
-                                .Text_Lambda([this]() {
-                                    return (Owner && Owner->IsTestConsoleExpanded())
-                                        ? FText::FromString(TEXT("// 实战测试控制台 [F10]  [ - ]"))
-                                        : FText::FromString(TEXT("// 实战测试控制台 [F10]  [ + ]"));
-                                })
-                                .Font(Rhine3DInternal::MakeRhineFont(9, true))
-                                .ColorAndOpacity(FLinearColor(1.0f, 0.88f, 0.69f, 1.0f))
-                            ]
-                        ]
-                        + SVerticalBox::Slot().AutoHeight().Padding(FMargin(0.0f, 6.0f, 0.0f, 0.0f))
-                        [
-                            SNew(SVerticalBox)
-                            .Visibility_Lambda([this]() { return (Owner && Owner->IsTestConsoleExpanded()) ? EVisibility::Visible : EVisibility::Collapsed; })
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[B] 重放 1.6s 开机校准动效")), [this]() { if (Owner) Owner->TriggerBootSequence(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[X] 模拟装甲受击 + 震动")), [this]() { if (Owner) Owner->TriggerSimulatedHit(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[N] 切换 >85% 过热流动告警")), [this]() { if (Owner) Owner->ToggleSimulatedOverheat(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[Q] 切换自瞄锁定预览")), [this]() { if (Owner) Owner->ToggleAutoAimPreview(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[M] 切换小地图 3D / 2D")), [this]() { if (Owner) Owner->ToggleMinimap3D(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [
-                                SNew(SBox)
-                                .Visibility(Rhine3DInternal::IsOutpostPreviewEnabled() ? EVisibility::Visible : EVisibility::Collapsed)
-                                [ MakeConsoleBtn(FText::FromString(TEXT("[O] 前哨站界面预览")), [this]() { if (Owner) Owner->CycleSimulatedOutpostCapture(); }) ]
-                            ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[E] 触发事件播报 + 增益流光")), [this]() { if (Owner) Owner->TriggerSampleEventToast(); }) ]
-                            + SVerticalBox::Slot().AutoHeight().Padding(0, 2)
-                            [ MakeConsoleBtn(FText::FromString(TEXT("[F11] 切换官方 2026 UI")), [this]() { if (Owner) Owner->RequestSwitchUiMode(); }) ]
-                        ]
-                    ]
-                ]
-            ]
         ];
     }
 
@@ -1556,13 +2105,12 @@ void FRhine3DHudController::UpdateFrame(UWorld* World, const FRhine3DHudState& I
             bPrev = bNow;
             return bTrig;
         };
-        if (CheckEdge(EKeys::B, bPrevB)) TriggerBootSequence();
+        // B (boot replay) and F10 (debug/test console) hotkeys are intentionally disabled.
         // X key is reserved for manual gyro faster (GyroFaster); do not trigger simulated hit on X.
         if (CheckEdge(EKeys::N, bPrevN)) ToggleSimulatedOverheat();
         if (CheckEdge(EKeys::M, bPrevM)) ToggleMinimap3D();
         if (CheckEdge(EKeys::O, bPrevO)) CycleSimulatedOutpostCapture();
         if (CheckEdge(EKeys::E, bPrevE)) TriggerSampleEventToast();
-        if (CheckEdge(EKeys::F10, bPrevF10)) ToggleTestConsoleExpanded();
     }
 
     if (bBootActive)
@@ -1571,34 +2119,51 @@ void FRhine3DHudController::UpdateFrame(UWorld* World, const FRhine3DHudState& I
         if (BootProgress >= 1.65f) bBootActive = false;
     }
 
-    const float GimYawVel = (InState.GimbalYawRad - PrevGimbalYaw) / Dt;
-    const float GimPitchVel = (InState.GimbalPitchRad - PrevGimbalPitch) / Dt;
-    PrevGimbalYaw = InState.GimbalYawRad;
-    PrevGimbalPitch = InState.GimbalPitchRad;
-
-    const float TargetParX = FMath::Clamp(FMath::Sin(InState.GimbalYawRad) * 0.55f + GimYawVel * 0.14f, -1.0f, 1.0f);
-    const float TargetParY = FMath::Clamp(InState.GimbalPitchRad * 0.70f + GimPitchVel * 0.14f, -1.0f, 1.0f);
-    ParX = UKismetMathLibrary::FloatSpringInterp(ParX, TargetParX, ParXSpring, 52.0f, 0.74f, Dt);
-    ParY = UKismetMathLibrary::FloatSpringInterp(ParY, TargetParY, ParYSpring, 52.0f, 0.74f, Dt);
-
-    if (InState.TotalShotsFired > PrevShotsFired)
+    if (InState.bCommanderMode)
     {
-        RecoilSpring.Velocity += 9.5f;
+        ParX = 0.0f;
+        ParY = 0.0f;
+        ParXSpring.Reset();
+        ParYSpring.Reset();
+        Recoil = 0.0f;
+        RecoilSpring.Reset();
+        ShakeX = 0.0f;
+        ShakeY = 0.0f;
+        PrevGimbalYaw = InState.GimbalYawRad;
+        PrevGimbalPitch = InState.GimbalPitchRad;
         PrevShotsFired = InState.TotalShotsFired;
     }
-    Recoil = FMath::Max(0.0f, UKismetMathLibrary::FloatSpringInterp(Recoil, 0.0f, RecoilSpring, 155.0f, 0.65f, Dt));
+    else
+    {
+        const float GimYawVel = (InState.GimbalYawRad - PrevGimbalYaw) / Dt;
+        const float GimPitchVel = (InState.GimbalPitchRad - PrevGimbalPitch) / Dt;
+        PrevGimbalYaw = InState.GimbalYawRad;
+        PrevGimbalPitch = InState.GimbalPitchRad;
+
+        const float TargetParX = FMath::Clamp(FMath::Sin(InState.GimbalYawRad) * 0.55f + GimYawVel * 0.14f, -1.0f, 1.0f);
+        const float TargetParY = FMath::Clamp(InState.GimbalPitchRad * 0.70f + GimPitchVel * 0.14f, -1.0f, 1.0f);
+        ParX = UKismetMathLibrary::FloatSpringInterp(ParX, TargetParX, ParXSpring, 52.0f, 0.74f, Dt);
+        ParY = UKismetMathLibrary::FloatSpringInterp(ParY, TargetParY, ParYSpring, 52.0f, 0.74f, Dt);
+
+        if (InState.TotalShotsFired > PrevShotsFired)
+        {
+            RecoilSpring.Velocity += 9.5f;
+            PrevShotsFired = InState.TotalShotsFired;
+        }
+        Recoil = FMath::Max(0.0f, UKismetMathLibrary::FloatSpringInterp(Recoil, 0.0f, RecoilSpring, 155.0f, 0.65f, Dt));
+
+        if (InState.OwnHitFlash > 0.90f && FMath::Abs(ShakeX) < 1.0f)
+        {
+            ShakeX = FMath::FRandRange(-14.0f, 14.0f);
+            ShakeY = FMath::FRandRange(-10.0f, 10.0f);
+        }
+        ShakeX *= FMath::Pow(0.0015f, Dt);
+        ShakeY *= FMath::Pow(0.0015f, Dt);
+    }
 
     const bool bLockedNow = InState.bAutoAimLocked || bAutoAimPreview;
     LockBlend += ((bLockedNow ? 1.0f : 0.0f) - LockBlend) * FMath::Min(1.0f, Dt * 10.0f);
     MapTiltRad = UKismetMathLibrary::FloatSpringInterp(MapTiltRad, bMinimap3D ? 0.56f : 0.001f, MapTiltSpring, 64.0f, 0.85f, Dt);
-
-    if (InState.OwnHitFlash > 0.90f && FMath::Abs(ShakeX) < 1.0f)
-    {
-        ShakeX = FMath::FRandRange(-14.0f, 14.0f);
-        ShakeY = FMath::FRandRange(-10.0f, 10.0f);
-    }
-    ShakeX *= FMath::Pow(0.0015f, Dt);
-    ShakeY *= FMath::Pow(0.0015f, Dt);
     SimHitFlash = FMath::Max(0.0f, SimHitFlash - Dt * 1.45f);
 
     const float OwnPct   = FMath::Clamp(float(InState.OwnHp) / float(FMath::Max(1, InState.OwnMaxHp)), 0.0f, 1.0f);

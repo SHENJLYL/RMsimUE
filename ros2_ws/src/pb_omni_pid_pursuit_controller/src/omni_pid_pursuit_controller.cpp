@@ -764,6 +764,84 @@ geometry_msgs::msg::TwistStamped OmniPidPursuitController::computeVelocityComman
           break;
         }
       }
+      // Wall-hug departure: when the chassis is parked flat against a wall
+      // (center clearance < esc_r, e.g. 0.19-0.30 m), even a 0.15 m perpendicular
+      // step can still have clearance < esc_r. Pick the direction whose clearance
+      // strictly increases at every step and reaches full esc_r by 0.35-0.55 m.
+      if (!found) {
+        const double res = costmap->getResolution();
+        const double search_r = esc_r + 0.45;
+        const int search_cells = static_cast<int>(std::ceil(search_r / std::max(0.01, res)));
+        auto min_obstacle_dist = [&](double rx, double ry) -> double {
+          const double wx = origin.x + rx;
+          const double wy = origin.y + ry;
+          unsigned int cx_i = 0, cy_i = 0;
+          if (!costmap->worldToMap(wx, wy, cx_i, cy_i)) {
+            return 0.0;
+          }
+          const int sx = static_cast<int>(costmap->getSizeInCellsX());
+          const int sy = static_cast<int>(costmap->getSizeInCellsY());
+          const int x0 = std::max(0, static_cast<int>(cx_i) - search_cells);
+          const int x1 = std::min(sx - 1, static_cast<int>(cx_i) + search_cells);
+          const int y0 = std::max(0, static_cast<int>(cy_i) - search_cells);
+          const int y1 = std::min(sy - 1, static_cast<int>(cy_i) + search_cells);
+          double min_d = search_r;
+          for (int my = y0; my <= y1; ++my) {
+            for (int mx = x0; mx <= x1; ++mx) {
+              const unsigned char c = costmap->getCost(
+                static_cast<unsigned int>(mx), static_cast<unsigned int>(my));
+              if (c < nav2_costmap_2d::LETHAL_OBSTACLE) {
+                continue;
+              }
+              double ox = 0.0, oy = 0.0;
+              costmap->mapToWorld(
+                static_cast<unsigned int>(mx), static_cast<unsigned int>(my), ox, oy);
+              const double d = std::hypot(ox - wx, oy - wy);
+              if (d < min_d) {
+                min_d = d;
+              }
+            }
+          }
+          return min_d;
+        };
+
+        const double c0 = min_obstacle_dist(0.0, 0.0);
+        if (c0 < esc_r + 0.08) {
+          double best_esc_score = -1e18;
+          sweep::Vector best_esc_dir{0.0, 0.0};
+          bool found_esc = false;
+          constexpr int kEscDirs = 24;
+          for (int i = 0; i < kEscDirs; ++i) {
+            const double a = ang1 + (2.0 * M_PI * i) / kEscDirs;
+            const sweep::Vector dir{std::cos(a), std::sin(a)};
+            const double c10 = min_obstacle_dist(dir.x * 0.10, dir.y * 0.10);
+            if (c10 <= c0 + 0.02) {continue;}
+            const double c22 = min_obstacle_dist(dir.x * 0.22, dir.y * 0.22);
+            if (c22 <= c10 + 0.02) {continue;}
+            const double c38 = min_obstacle_dist(dir.x * 0.38, dir.y * 0.38);
+            const double c55 = min_obstacle_dist(dir.x * 0.55, dir.y * 0.55);
+            const bool clear_38 = (c38 >= esc_r && disk_cost_r(dir.x * 0.38, dir.y * 0.38, esc_r) >= 0);
+            const bool clear_55 = (c38 > c22 + 0.01 && c55 >= esc_r &&
+              disk_cost_r(dir.x * 0.55, dir.y * 0.55, esc_r) >= 0);
+            if (!clear_38 && !clear_55) {continue;}
+            const double align = dir.x * t1.x + dir.y * t1.y;
+            const double esc_score = (c38 + c55) + 0.10 * align;
+            if (esc_score > best_esc_score) {
+              best_esc_score = esc_score;
+              best_esc_dir = dir;
+              found_esc = true;
+            }
+          }
+          if (found_esc) {
+            best_u1 = best_esc_dir * 0.75;
+            found = true;
+            RCLCPP_INFO_THROTTLE(
+              logger_, *clock_, 1000,
+              "Wall-hug departure: c0=%.3f m -> escaping along dir=(%.2f, %.2f) at 0.75 m/s",
+              c0, best_esc_dir.x, best_esc_dir.y);
+          }
+        }
+      }
     }
 
     geometry_msgs::msg::TwistStamped cmd;

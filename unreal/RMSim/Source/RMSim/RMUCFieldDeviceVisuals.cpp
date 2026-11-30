@@ -6,11 +6,13 @@
 #include "CollisionShape.h"
 #include "Components/BoxComponent.h"
 #include "Components/PointLightComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
 #include "Components/StaticMeshComponent.h"
 #include "Dom/JsonObject.h"
 #include "Engine/HitResult.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
+#include "Engine/TextureRenderTarget2D.h"
 #include "Engine/World.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Math/RotationMatrix.h"
@@ -70,6 +72,24 @@ struct FRuneSurfaceGeometry
             const FVector2D U(FMath::Cos(A), FMath::Sin(A));
             const FVector2D V(FMath::Cos(B), FMath::Sin(B));
             AddQuad(Center + Inner * U, Center + Outer * U, Center + Outer * V, Center + Inner * V);
+        }
+    }
+
+    void AddTargetSpokes()
+    {
+        // Figure 5-21: four posts at 90°, 35 mm at the rim, 7° taper, 100 mm inward.
+        const double Inner = PlateFaceRadiusCm - 10.;
+        constexpr double OuterHalf = 1.75;
+        const double InnerHalf = OuterHalf - 10. * FMath::Tan(FMath::DegreesToRadians(7.));
+        const double Outer = FMath::Sqrt(FMath::Square(PlateFaceRadiusCm) - FMath::Square(OuterHalf));
+        const FVector2D Centre(PlateRadiusCm, 0.);
+        for (const FVector2D RadialDirection : {FVector2D(1., 0.), FVector2D(0., 1.), FVector2D(-1., 0.), FVector2D(0., -1.)})
+        {
+            const FVector2D Across(-RadialDirection.Y, RadialDirection.X);
+            AddQuad(Centre + Inner * RadialDirection - InnerHalf * Across,
+                Centre + Outer * RadialDirection - OuterHalf * Across,
+                Centre + Outer * RadialDirection + OuterHalf * Across,
+                Centre + Inner * RadialDirection + InnerHalf * Across);
         }
     }
 };
@@ -480,6 +500,34 @@ UStaticMesh* FRMUCFieldDeviceVisuals::BindOutposts(AActor& DeviceOwner, UStaticM
         OutpostFaceLights[Team].Reset();
         OutpostGuideLights[Team] = RMUCArmorPresentation::AddPointLight(DeviceOwner, CentreMesh,
             OutpostPivot(Team) + FVector(0, 0, 68), DartGuideGreen, 68.f);
+        // Apply pure 525 nm emissive green directly to the original CAD RM27_M22 guide-lamp lens slot
+        // on both the Outpost rotor and fixed centre platform (ZERO added sphere meshes!).
+        if (MarkerMaterial)
+        {
+            const int32 RotorLensSlot = Rotors[Team]->GetMaterialIndex(TEXT("RM27_M22"));
+            if (RotorLensSlot != INDEX_NONE)
+            {
+                if (auto* Dyn = Rotor->CreateDynamicMaterialInstance(RotorLensSlot, MarkerMaterial))
+                {
+                    Dyn->SetVectorParameterValue(PaintTintParameter, FLinearColor(0.0f, 1.0f, 0.0f, 1.f));
+                    Dyn->SetVectorParameterValue(LampColorParameter, FLinearColor(0.0f, 7.0f, 0.0f, 1.f));
+                    OutpostGuideBeaconMats[Team] = Dyn;
+                }
+            }
+            if (Team == 0)
+            {
+                const int32 FixedLensSlot = Fixed->GetMaterialIndex(TEXT("RM27_M22"));
+                if (FixedLensSlot != INDEX_NONE)
+                {
+                    if (auto* FixedDyn = CentreMesh.CreateDynamicMaterialInstance(FixedLensSlot, MarkerMaterial))
+                    {
+                        FixedDyn->SetVectorParameterValue(PaintTintParameter, FLinearColor(0.0f, 1.0f, 0.0f, 1.f));
+                        FixedDyn->SetVectorParameterValue(LampColorParameter, FLinearColor(0.0f, 7.0f, 0.0f, 1.f));
+                        OutpostFixedGuideMat = FixedDyn;
+                    }
+                }
+            }
+        }
         OutpostMarkers[Team].Reset();
         if (MarkerMaterial)
         {
@@ -557,6 +605,11 @@ void FRMUCFieldDeviceVisuals::UpdateOutpostAffiliation(bool bRedSiteOwnerRed, bo
         for (const auto& Light : OutpostFaceLights[Site])
             RMUCArmorPresentation::SetPointLight(Light.Get(), Color, Alive[Site] ? 2.55f : 0.f);
         RMUCArmorPresentation::SetPointLight(OutpostGuideLights[Site].Get(), DartGuideGreen, Alive[Site] ? 4.5f : 0.f);
+        if (auto* BeaconMat = OutpostGuideBeaconMats[Site].Get())
+        {
+            BeaconMat->SetVectorParameterValue(LampColorParameter,
+                Alive[Site] ? FLinearColor(0.0f, 7.0f, 0.0f, 1.f) : FLinearColor(0.f, 0.f, 0.f, 1.f));
+        }
         for (const auto& Candidate : OutpostMarkers[Site])
         {
             if (auto* Marker = Candidate.Get())
@@ -680,11 +733,81 @@ bool FRMUCFieldDeviceVisuals::BindDartGates(AActor& Owner, AStaticMeshActor* Red
     if (!Launcher)
         UE_LOG(LogTemp, Warning, TEXT("RMUC_DART_LAUNCHER_UNAVAILABLE mount=%s"), *LauncherDescription);
 
+    struct FArticulatedSpec
+    {
+        bool bValid = false;
+        FVector RailDir = FVector::ForwardVector;
+        FVector RailNormal = FVector::UpVector;
+        FVector DartSeatRailM = FVector::ZeroVector;
+        double StrokeM = 0.145;
+        double PitchM = 0.004;
+        double YellowRestM = 0.30;
+        double BlackRestM = 0.30;
+        double LatchReleasePitchDeg = -34.0;
+        UStaticMesh* FrameMesh = nullptr;
+        UStaticMesh* LeadScrewMesh = nullptr;
+        UStaticMesh* LeadCarriageMesh = nullptr;
+        UStaticMesh* LatchHookMesh = nullptr;
+        UStaticMesh* ShuttleMesh = nullptr;
+        UStaticMesh* YellowSpringsMesh = nullptr;
+        UStaticMesh* BlackSpringsMesh = nullptr;
+        FVector LeadScrewAnchorM = FVector::ZeroVector;
+        FVector LeadCarriageAnchorM = FVector::ZeroVector;
+        FVector ShuttleAnchorM = FVector::ZeroVector;
+        FVector YellowAnchorM = FVector::ZeroVector;
+        FVector BlackAnchorM = FVector::ZeroVector;
+    } ArtSpec;
+    {
+        const FString ArtPath = FPaths::ConvertRelativePathToFull(
+            FPaths::ProjectDir(), TEXT("../../assets/maps/rmuc2027/dart-launcher/articulated-mount.json"));
+        FString ArtJson;
+        TSharedPtr<FJsonObject> ArtObj;
+        const TSharedPtr<FJsonObject>* PartsObj = nullptr;
+        if (FFileHelper::LoadFileToString(ArtJson, *ArtPath) &&
+            FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(ArtJson), ArtObj) && ArtObj &&
+            ReadBaseVector(*ArtObj, TEXT("rail_dir"), ArtSpec.RailDir) && ArtSpec.RailDir.IsUnit() &&
+            ReadBaseVector(*ArtObj, TEXT("rail_normal"), ArtSpec.RailNormal) && ArtSpec.RailNormal.IsUnit() &&
+            ReadBaseVector(*ArtObj, TEXT("dart_seat_on_shuttle_rail_m"), ArtSpec.DartSeatRailM) &&
+            ArtObj->TryGetNumberField(TEXT("stroke_m"), ArtSpec.StrokeM) && ArtSpec.StrokeM > 0. &&
+            ArtObj->TryGetNumberField(TEXT("lead_screw_pitch_m"), ArtSpec.PitchM) && ArtSpec.PitchM > 0. &&
+            ArtObj->TryGetNumberField(TEXT("yellow_spring_rest_length_m"), ArtSpec.YellowRestM) && ArtSpec.YellowRestM > 0. &&
+            ArtObj->TryGetNumberField(TEXT("black_spring_rest_length_m"), ArtSpec.BlackRestM) && ArtSpec.BlackRestM > 0. &&
+            ArtObj->TryGetNumberField(TEXT("latch_release_pitch_deg"), ArtSpec.LatchReleasePitchDeg) &&
+            ArtObj->TryGetObjectField(TEXT("parts"), PartsObj) && PartsObj)
+        {
+            const auto LoadPart = [&](const TCHAR* Key, UStaticMesh*& OutMesh, FVector* OutAnchor)
+            {
+                const TSharedPtr<FJsonObject>* Entry = nullptr;
+                FString AssetPath;
+                if (!(*PartsObj)->TryGetObjectField(Key, Entry) || !Entry ||
+                    !(*Entry)->TryGetStringField(TEXT("mesh_asset"), AssetPath))
+                    return false;
+                if (OutAnchor && !ReadBaseVector(**Entry, TEXT("anchor_m"), *OutAnchor))
+                    return false;
+                OutMesh = LoadObject<UStaticMesh>(nullptr, *AssetPath, nullptr, LOAD_NoWarn);
+                return OutMesh != nullptr;
+            };
+            ArtSpec.bValid =
+                LoadPart(TEXT("dart_launcher_frame"), ArtSpec.FrameMesh, nullptr) &&
+                LoadPart(TEXT("dart_launcher_lead_screw"), ArtSpec.LeadScrewMesh, &ArtSpec.LeadScrewAnchorM) &&
+                LoadPart(TEXT("dart_launcher_lead_carriage"), ArtSpec.LeadCarriageMesh, &ArtSpec.LeadCarriageAnchorM) &&
+                LoadPart(TEXT("dart_launcher_latch_hook"), ArtSpec.LatchHookMesh, nullptr) &&
+                LoadPart(TEXT("dart_launcher_shuttle"), ArtSpec.ShuttleMesh, &ArtSpec.ShuttleAnchorM) &&
+                LoadPart(TEXT("dart_launcher_yellow_springs"), ArtSpec.YellowSpringsMesh, &ArtSpec.YellowAnchorM) &&
+                LoadPart(TEXT("dart_launcher_black_springs"), ArtSpec.BlackSpringsMesh, &ArtSpec.BlackAnchorM);
+        }
+        if (ArtSpec.bValid)
+        {
+            UE_LOG(LogTemp, Display, TEXT("RMUC_DART_ARTICULATED_MANIFEST_LOADED stroke_m=%.4f yellow_m=%.4f black_m=%.4f"),
+                ArtSpec.StrokeM, ArtSpec.YellowRestM, ArtSpec.BlackRestM);
+        }
+    }
+
     FVector SpacerSizeM;
     TArray<FVector> RedSpacerCentres;
     const TSharedPtr<FJsonObject>* SpacerSpec = nullptr;
     const TArray<TSharedPtr<FJsonValue>>* Centres = nullptr;
-    if (Launcher && LauncherMount->TryGetObjectField(TEXT("spacer_pads"), SpacerSpec) && SpacerSpec &&
+    if ((Launcher || ArtSpec.bValid) && LauncherMount && LauncherMount->TryGetObjectField(TEXT("spacer_pads"), SpacerSpec) && SpacerSpec &&
         ReadBaseVector(**SpacerSpec, TEXT("size_m"), SpacerSizeM) && SpacerSizeM.GetMin() > 0. &&
         (*SpacerSpec)->TryGetArrayField(TEXT("red_centres"), Centres))
     {
@@ -734,7 +857,8 @@ bool FRMUCFieldDeviceVisuals::BindDartGates(AActor& Owner, AStaticMeshActor* Red
         Tray->RegisterComponent();
         DartTrays[Team] = Tray;
 
-        if (!Launcher) continue;
+        UStaticMesh* RootLauncherMesh = ArtSpec.bValid ? ArtSpec.FrameMesh : Launcher;
+        if (!RootLauncherMesh) continue;
         // The display and its spacer pads travel with the tray independently of the door.
         const double Sign = Team == 0 ? 1. : -1.;
         const FVector ToUnreal(Sign, -Sign, 1.);
@@ -744,12 +868,87 @@ bool FRMUCFieldDeviceVisuals::BindDartGates(AActor& Owner, AStaticMeshActor* Red
         Display->SetupAttachment(Tray);
         Display->SetCollisionProfileName(TEXT("NoCollision"));
         Display->SetCanEverAffectNavigation(false);
-        Display->SetStaticMesh(Launcher);
+        Display->SetStaticMesh(RootLauncherMesh);
         Display->SetRelativeTransform(FTransform(
             FRotationMatrix::MakeFromXZ(RedForward * ToUnreal, RedUp * ToUnreal).Rotator(),
             RedOrigin * ToUnreal * 100., FVector(LauncherScale)));
         Display->RegisterComponent();
         DartLaunchers[Team] = Display;
+
+        if (ArtSpec.bValid)
+        {
+            FArticulatedDartRig& Rig = DartRigs[Team];
+            Rig = {};
+            const FVector LocalToUE(1., -1., 1.);
+            Rig.RailDirUE = (ArtSpec.RailDir * LocalToUE).GetSafeNormal();
+            Rig.RailNormalUE = (ArtSpec.RailNormal * LocalToUE).GetSafeNormal();
+            Rig.RailRotator = FRotationMatrix::MakeFromXZ(Rig.RailDirUE, Rig.RailNormalUE).Rotator();
+            Rig.RailElevationDeg = FMath::RadiansToDegrees(FMath::Asin(FMath::Clamp(Rig.RailDirUE.Z, -1., 1.)));
+            Rig.BaseLauncherRelRot = Display->GetRelativeRotation();
+            Rig.YawOffsetDeg = 0.f;
+            Rig.StrokeCm = ArtSpec.StrokeM * 100.;
+            Rig.LeadScrewPitchCm = ArtSpec.PitchM * 100.;
+            Rig.YellowRestCm = ArtSpec.YellowRestM * 100.;
+            Rig.BlackRestCm = ArtSpec.BlackRestM * 100.;
+            Rig.LatchReleasePitchDeg = ArtSpec.LatchReleasePitchDeg;
+            Rig.DartSeatOnShuttleCm = ArtSpec.DartSeatRailM * FVector(100., -100., 100.);
+
+            const auto AttachArtPart = [&](USceneComponent* Parent, UStaticMesh* Mesh, const FVector& RelLocCm, const FRotator& RelRot)
+            {
+                auto* Comp = NewObject<UStaticMeshComponent>(&Owner);
+                Owner.AddInstanceComponent(Comp);
+                Comp->SetMobility(EComponentMobility::Movable);
+                Comp->SetupAttachment(Parent);
+                Comp->SetCollisionProfileName(TEXT("NoCollision"));
+                Comp->SetCanEverAffectNavigation(false);
+                Comp->SetStaticMesh(Mesh);
+                Comp->SetRelativeTransform(FTransform(RelRot, RelLocCm, FVector::OneVector));
+                Comp->RegisterComponent();
+                return Comp;
+            };
+
+            const FVector ScrewLocCm = ArtSpec.LeadScrewAnchorM * FVector(100., -100., 100.);
+            Rig.CarriageBaseLocCm = ArtSpec.LeadCarriageAnchorM * FVector(100., -100., 100.);
+            Rig.ShuttleBaseLocCm = ArtSpec.ShuttleAnchorM * FVector(100., -100., 100.);
+            const FVector YellowLocCm = ArtSpec.YellowAnchorM * FVector(100., -100., 100.);
+            const FVector BlackLocCm = ArtSpec.BlackAnchorM * FVector(100., -100., 100.);
+
+            Rig.LeadScrew = AttachArtPart(Display, ArtSpec.LeadScrewMesh, ScrewLocCm, Rig.RailRotator);
+            Rig.LeadCarriage = AttachArtPart(Display, ArtSpec.LeadCarriageMesh, Rig.CarriageBaseLocCm, Rig.RailRotator);
+            Rig.LatchHook = AttachArtPart(Rig.LeadCarriage.Get(), ArtSpec.LatchHookMesh, FVector::ZeroVector, FRotator::ZeroRotator);
+            Rig.Shuttle = AttachArtPart(Display, ArtSpec.ShuttleMesh, Rig.ShuttleBaseLocCm, Rig.RailRotator);
+            Rig.YellowSprings = AttachArtPart(Display, ArtSpec.YellowSpringsMesh, YellowLocCm, Rig.RailRotator);
+            Rig.BlackSprings = AttachArtPart(Display, ArtSpec.BlackSpringsMesh, BlackLocCm, Rig.RailRotator);
+            Rig.bReady = true;
+            SetDartMechanismState(Team == 0, 0.f, 0.f, 0.f, 0.f);
+            UE_LOG(LogTemp, Display, TEXT("RMUC_DART_ARTICULATED_BOUND team=%s stroke_cm=%.2f pitch_deg=%.3f"),
+                Team == 0 ? TEXT("red") : TEXT("blue"), Rig.StrokeCm, Rig.RailRotator.Pitch);
+        }
+        else
+        {
+            const TCHAR* DisplaySlots[] = {TEXT("UserDart_dart_launcher_guanghui_15"),
+                TEXT("UserDart_dart_launcher_guanghui_00"), TEXT("UserDart_dart_launcher_guanghui_03")};
+            const TCHAR* DisplayFinishes[] = {TEXT("UserDart_CoilDisplay"), TEXT("UserDart_DarkCoilDisplay"),
+                TEXT("UserDart_LatchDisplay")};
+            for (int32 Index = 0; Index < UE_ARRAY_COUNT(DisplaySlots); ++Index)
+            {
+                const int32 Slot = RootLauncherMesh->GetMaterialIndex(FName(DisplaySlots[Index]));
+                if (Slot == INDEX_NONE) continue;
+                const TCHAR* Name = DisplayFinishes[Index];
+                const FString Path = FString::Printf(
+                    TEXT("/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/Presentation/%s.%s"), Name, Name);
+                if (auto* Finish = LoadObject<UMaterialInterface>(nullptr, *Path, nullptr, LOAD_NoWarn))
+                {
+                    if (auto* Animated = UMaterialInstanceDynamic::Create(Finish, Display))
+                    {
+                        Display->SetMaterial(Slot, Animated);
+                        DartDisplayMaterials[Team][Index] = Animated;
+                        UE_LOG(LogTemp, Display, TEXT("RMUC_DART_COIL_BOUND team=%s material=%s"),
+                            Team == 0 ? TEXT("red") : TEXT("blue"), Name);
+                    }
+                }
+            }
+        }
         if (SpacerMesh)
         {
             for (const FVector& Centre : RedSpacerCentres)
@@ -761,7 +960,7 @@ bool FRMUCFieldDeviceVisuals::BindDartGates(AActor& Owner, AStaticMeshActor* Red
                 Spacer->SetCollisionProfileName(TEXT("NoCollision"));
                 Spacer->SetCanEverAffectNavigation(false);
                 Spacer->SetStaticMesh(SpacerMesh);
-                Spacer->SetMaterial(0, Launcher->GetMaterial(0));
+                Spacer->SetMaterial(0, RootLauncherMesh->GetMaterial(0));
                 Spacer->SetRelativeTransform(FTransform(Display->GetRelativeRotation(), Centre * ToUnreal * 100., SpacerSizeM));
                 Spacer->RegisterComponent();
             }
@@ -769,9 +968,9 @@ bool FRMUCFieldDeviceVisuals::BindDartGates(AActor& Owner, AStaticMeshActor* Red
                 Team == 0 ? TEXT("red") : TEXT("blue"), RedSpacerCentres.Num());
         }
         DartLauncherExitCm = ExitOffset * FVector(100., -100., 100.);
-        UE_LOG(LogTemp, Display, TEXT("RMUC_DART_LAUNCHER_BOUND team=%s asset=%s location=%s size_cm=%s scale=%.3f"),
-            Team == 0 ? TEXT("red") : TEXT("blue"), *Launcher->GetPathName(), *Display->GetComponentLocation().ToCompactString(),
-            *(Launcher->GetBoundingBox().GetSize() * LauncherScale).ToCompactString(), LauncherScale);
+        UE_LOG(LogTemp, Display, TEXT("RMUC_DART_LAUNCHER_BOUND team=%s asset=%s location=%s size_cm=%s scale=%.3f articulated=%d"),
+            Team == 0 ? TEXT("red") : TEXT("blue"), *RootLauncherMesh->GetPathName(), *Display->GetComponentLocation().ToCompactString(),
+            *(RootLauncherMesh->GetBoundingBox().GetSize() * LauncherScale).ToCompactString(), LauncherScale, ArtSpec.bValid);
     }
     UpdateDartGates(0., 0.);
     UE_LOG(LogTemp, Display, TEXT("RMUC_DART_VISUALS_BOUND source=3749800 gate_count=2 tray_count=2 guide_stroke_m=%.5f tray_stroke_m=%.3f collision=static_drive_and_moving_query"), Stroke, TrayStroke);
@@ -879,6 +1078,231 @@ void FRMUCFieldDeviceVisuals::UpdateDartGates(double RedOpenFraction, double Blu
         DartGates[Team]->SetRelativeLocation((1. - Open) * DartRedGateClosedCm * FVector(Side, Side, 1.));
     }
 }
+
+void FRMUCFieldDeviceVisuals::SetDartDisplayMotion(bool bRed, float Coil, float Latch)
+{
+    const int32 Team = bRed ? 0 : 1;
+    if (DartRigs[Team].bReady)
+    {
+        const float Pull = FMath::Clamp(Coil, 0.f, 1.f);
+        const float Hook = FMath::Clamp(Latch, 0.f, 1.f);
+        const float Carriage = FMath::Clamp(1.f - Pull, 0.f, 1.f);
+        const float ScrewDeg = float(Carriage * (DartRigs[Team].StrokeCm / FMath::Max(0.05, DartRigs[Team].LeadScrewPitchCm)) * 360.);
+        SetDartMechanismState(bRed, Carriage, Pull, Hook, ScrewDeg);
+        return;
+    }
+    if (FMath::IsNearlyZero(Coil, .0005f)) Coil = 0.f;
+    if (DartCoilDisplayMotion[Team] != Coil)
+    {
+        DartCoilDisplayMotion[Team] = Coil;
+        if (auto* Yellow = DartDisplayMaterials[Team][0].Get())
+            Yellow->SetScalarParameterValue(TEXT("DartCoilDisplayMotion"), 1.8f * Coil);
+        if (auto* Dark = DartDisplayMaterials[Team][1].Get())
+            Dark->SetScalarParameterValue(TEXT("DartCoilDisplayMotion"), Coil);
+    }
+    if (DartLatchDisplayMotion[Team] != Latch)
+    {
+        DartLatchDisplayMotion[Team] = Latch;
+        if (auto* Finish = DartDisplayMaterials[Team][2].Get())
+            Finish->SetScalarParameterValue(TEXT("DartLatchDisplayMotion"), Latch);
+    }
+}
+
+void FRMUCFieldDeviceVisuals::SetDartMechanismState(bool bRed, float Carriage01, float ShuttlePull01, float HookFlip01, float ScrewAngleDeg)
+{
+    const int32 Team = bRed ? 0 : 1;
+    FArticulatedDartRig& Rig = DartRigs[Team];
+    Carriage01 = FMath::Clamp(Carriage01, 0.f, 1.f);
+    ShuttlePull01 = FMath::Clamp(ShuttlePull01, 0.f, 1.f);
+    HookFlip01 = FMath::Clamp(HookFlip01, 0.f, 1.f);
+    DartCoilDisplayMotion[Team] = ShuttlePull01;
+    DartLatchDisplayMotion[Team] = HookFlip01;
+    if (!Rig.bReady) return;
+
+    Rig.Carriage01 = Carriage01;
+    Rig.ShuttlePull01 = ShuttlePull01;
+    Rig.HookFlip01 = HookFlip01;
+    Rig.ScrewAngleDeg = ScrewAngleDeg;
+
+    if (auto* Carriage = Rig.LeadCarriage.Get())
+    {
+        Carriage->SetRelativeLocation(Rig.CarriageBaseLocCm + Rig.RailDirUE * (double(Carriage01) * Rig.StrokeCm));
+    }
+    if (auto* Hook = Rig.LatchHook.Get())
+    {
+        Hook->SetRelativeRotation(FRotator(double(HookFlip01) * Rig.LatchReleasePitchDeg, 0., 0.));
+    }
+    if (auto* Shuttle = Rig.Shuttle.Get())
+    {
+        Shuttle->SetRelativeLocation(Rig.ShuttleBaseLocCm - Rig.RailDirUE * (double(ShuttlePull01) * Rig.StrokeCm));
+    }
+    if (auto* Yellow = Rig.YellowSprings.Get())
+    {
+        const double YellowScaleX = FMath::Max(0.20, (Rig.YellowRestCm - double(ShuttlePull01) * Rig.StrokeCm) / Rig.YellowRestCm);
+        Yellow->SetRelativeScale3D(FVector(YellowScaleX, 1., 1.));
+    }
+    if (auto* Black = Rig.BlackSprings.Get())
+    {
+        const double BlackScaleX = (Rig.BlackRestCm + double(ShuttlePull01) * Rig.StrokeCm) / Rig.BlackRestCm;
+        Black->SetRelativeScale3D(FVector(BlackScaleX, 1., 1.));
+    }
+    if (auto* Screw = Rig.LeadScrew.Get())
+    {
+        const FQuat Spin(FVector::ForwardVector, FMath::DegreesToRadians(double(ScrewAngleDeg)));
+        Screw->SetRelativeRotation(Rig.RailRotator.Quaternion() * Spin);
+    }
+}
+
+void FRMUCFieldDeviceVisuals::SetDartLauncherYawOffsetDeg(bool bRed, float YawOffsetDeg)
+{
+    const int32 Team = bRed ? 0 : 1;
+    FArticulatedDartRig& Rig = DartRigs[Team];
+    auto* Display = DartLaunchers[Team].Get();
+    if (!Display) return;
+    const float Clamped = FMath::Clamp(YawOffsetDeg, -35.f, 35.f);
+    if (FMath::IsNearlyEqual(Rig.YawOffsetDeg, Clamped, 0.005f)) return;
+    Rig.YawOffsetDeg = Clamped;
+    const FQuat BaseQ = Rig.BaseLauncherRelRot.Quaternion();
+    const FQuat YawQ(FVector::UpVector, FMath::DegreesToRadians(double(Clamped)));
+    Display->SetRelativeRotation(YawQ * BaseQ);
+}
+
+void FRMUCFieldDeviceVisuals::SetDartSeatCameraActive(bool bRed, bool bActive)
+{
+    const int32 Team = bRed ? 0 : 1;
+    FArticulatedDartRig& Rig = DartRigs[Team];
+    if (Rig.bCameraActive == bActive && (!bActive || Rig.GreenLightCamera.IsValid())) return;
+    Rig.bCameraActive = bActive;
+    auto* Display = DartLaunchers[Team].Get();
+    if (!Display || !Display->GetOwner()) return;
+
+    if (!bActive)
+    {
+        if (auto* Cam = Rig.GreenLightCamera.Get())
+        {
+            Cam->bCaptureEveryFrame = false;
+            Cam->SetComponentTickEnabled(false);
+            Cam->SetActive(false);
+        }
+        return;
+    }
+
+    USceneCaptureComponent2D* Cam = Rig.GreenLightCamera.Get();
+    if (!Cam)
+    {
+        AActor* Owner = Display->GetOwner();
+        Cam = NewObject<USceneCaptureComponent2D>(Owner);
+        Owner->AddInstanceComponent(Cam);
+        Cam->SetMobility(EComponentMobility::Movable);
+        Cam->SetupAttachment(Display);
+        Cam->SetRelativeLocation(FVector(15., 0., 55.));
+        Cam->SetRelativeRotation(FRotator(10., 0., 0.));
+        Cam->FOVAngle = 48.f;
+        Cam->CaptureSource = SCS_FinalColorLDR;
+        Cam->bCaptureEveryFrame = false;
+        Cam->bCaptureOnMovement = false;
+        // Persist rendering state + lock manual exposure (disable eye-adaptation ramp) so one-shot
+        // CaptureScene() frames never blow out to solid white (255,255,255) on the first capture!
+        // Also strip exterior atmosphere/fog/bloom/Lumen/TAA and cull beyond 34 m (28x16 m arena diagonal ~32 m)
+        // on THIS 525 nm recognition sensor only — the main player screen still renders the full gym & outdoors!
+        Cam->bAlwaysPersistRenderingState = true;
+        Cam->ShowFlags.SetEyeAdaptation(false);
+        Cam->ShowFlags.SetLumenGlobalIllumination(false);
+        Cam->ShowFlags.SetLumenReflections(false);
+        Cam->ShowFlags.SetDynamicShadows(false);
+        Cam->ShowFlags.SetVolumetricFog(false);
+        Cam->ShowFlags.SetBloom(false);
+        Cam->ShowFlags.SetMotionBlur(false);
+        Cam->ShowFlags.SetAmbientOcclusion(false);
+        Cam->ShowFlags.SetScreenSpaceReflections(false);
+        Cam->ShowFlags.SetAntiAliasing(false);
+        Cam->ShowFlags.SetTemporalAA(false);
+        Cam->ShowFlags.SetContactShadows(false);
+        Cam->ShowFlags.SetAtmosphere(false);
+        Cam->ShowFlags.SetFog(false);
+        Cam->PostProcessSettings.bOverride_DynamicGlobalIlluminationMethod = true;
+        Cam->PostProcessSettings.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+        Cam->PostProcessSettings.bOverride_ReflectionMethod = true;
+        Cam->PostProcessSettings.ReflectionMethod = EReflectionMethod::None;
+        Cam->PostProcessSettings.bOverride_AutoExposureMethod = true;
+        Cam->PostProcessSettings.AutoExposureMethod = EAutoExposureMethod::AEM_Manual;
+        Cam->PostProcessSettings.bOverride_AutoExposureBias = true;
+        Cam->PostProcessSettings.AutoExposureBias = -1.8f;
+        Cam->MaxViewDistanceOverride = 3400.f;
+        auto* RT = NewObject<UTextureRenderTarget2D>(Cam);
+        RT->RenderTargetFormat = RTF_RGBA8_SRGB;
+        RT->InitAutoFormat(480, 360);
+        Cam->TextureTarget = RT;
+        Cam->RegisterComponent();
+        Rig.GreenLightCamera = Cam;
+        UE_LOG(LogTemp, Display, TEXT("RMUC_DART_CAMERA_ACTIVATED team=%s res=480x360 filter=525nm"),
+            bRed ? TEXT("red") : TEXT("blue"));
+    }
+    Cam->SetActive(true);
+}
+
+void FRMUCFieldDeviceVisuals::SetBaseGuideBeaconLit(bool bRed, bool bLit)
+{
+    const int32 Team = bRed ? 0 : 1;
+    if (auto* Mat = BaseGuideBeaconMats[Team].Get())
+    {
+        Mat->SetVectorParameterValue(LampColorParameter,
+            bLit ? FLinearColor(0.0f, 7.0f, 0.0f, 1.f) : FLinearColor(0.f, 0.f, 0.f, 1.f));
+    }
+}
+
+bool FRMUCFieldDeviceVisuals::GetDartSeatTransform(bool bRed, FTransform& OutPose) const
+{
+    const FArticulatedDartRig& Rig = DartRigs[bRed ? 0 : 1];
+    const auto* Shuttle = Rig.Shuttle.Get();
+    if (!Rig.bReady || !Shuttle) return false;
+    const FTransform& ShuttleWorld = Shuttle->GetComponentTransform();
+    OutPose = FTransform(ShuttleWorld.GetRotation(), ShuttleWorld.TransformPosition(Rig.DartSeatOnShuttleCm));
+    return !OutPose.ContainsNaN();
+}
+
+bool FRMUCFieldDeviceVisuals::GetDartMechanismFocus(bool bRed, FVector& OutHookWorld, FVector& OutStageWorld,
+    FVector& OutRailDirWorld, FVector& OutRailUpWorld) const
+{
+    const FArticulatedDartRig& Rig = DartRigs[bRed ? 0 : 1];
+    const auto* Hook = Rig.LatchHook.Get();
+    const auto* Shuttle = Rig.Shuttle.Get();
+    if (!Rig.bReady || !Hook || !Shuttle) return false;
+    OutHookWorld = Hook->GetComponentTransform().TransformPosition(FVector(-1.8, 0., 1.0));
+    OutStageWorld = Shuttle->GetComponentTransform().TransformPosition(FVector(0.5, 0., 5.5));
+    OutRailDirWorld = Shuttle->GetForwardVector();
+    OutRailUpWorld = Shuttle->GetUpVector();
+    return true;
+}
+
+#if WITH_DEV_AUTOMATION_TESTS
+bool FRMUCFieldDeviceVisuals::HasDartCoilDisplay(bool bRed) const
+{
+    const int32 Team = bRed ? 0 : 1;
+    if (DartRigs[Team].bReady) return true;
+    for (const auto& Finish : DartDisplayMaterials[Team])
+        if (!Finish.IsValid()) return false;
+    return true;
+}
+
+float FRMUCFieldDeviceVisuals::GetDartYellowSpringScaleX(bool bRed) const
+{
+    const auto* Yellow = DartRigs[bRed ? 0 : 1].YellowSprings.Get();
+    return Yellow ? float(Yellow->GetRelativeScale3D().X) : 1.f;
+}
+
+float FRMUCFieldDeviceVisuals::GetDartBlackSpringScaleX(bool bRed) const
+{
+    const auto* Black = DartRigs[bRed ? 0 : 1].BlackSprings.Get();
+    return Black ? float(Black->GetRelativeScale3D().X) : 1.f;
+}
+
+float FRMUCFieldDeviceVisuals::GetDartHookPitchDeg(bool bRed) const
+{
+    const auto* Hook = DartRigs[bRed ? 0 : 1].LatchHook.Get();
+    return Hook ? float(Hook->GetRelativeRotation().Pitch) : 0.f;
+}
+#endif
 
 void FRMUCFieldDeviceVisuals::UpdateDartTrays(double RedExtension, double BlueExtension)
 {
@@ -1003,6 +1427,24 @@ bool FRMUCFieldDeviceVisuals::BindBaseArmor(AActor& Owner, AStaticMeshActor* Vis
         {
             BaseDartHeads[Team] = AttachMesh(*Visual, DartVisual[Team], true, false);
             BaseDartHeadQueries[Team] = AttachMesh(*Contact, DartQuery[Team], true, true);
+            if (auto* Head = BaseDartHeads[Team].Get())
+            {
+                // Apply pure 525 nm emissive green directly to the original Base CAD RM27_M22 guide-lamp lens
+                // (ZERO added sphere meshes!).
+                if (UMaterialInterface* LampMat = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/RMSim/Maps/rmuc2027/Rune/RuneLamp.RuneLamp")))
+                {
+                    const int32 LensSlot = Head->GetMaterialIndex(TEXT("RM27_M22"));
+                    if (LensSlot != INDEX_NONE)
+                    {
+                        if (auto* LensDyn = Head->CreateDynamicMaterialInstance(LensSlot, LampMat))
+                        {
+                            LensDyn->SetVectorParameterValue(PaintTintParameter, FLinearColor(0.0f, 1.0f, 0.0f, 1.f));
+                            LensDyn->SetVectorParameterValue(LampColorParameter, FLinearColor(0.0f, 7.0f, 0.0f, 1.f));
+                            BaseGuideBeaconMats[Team] = LensDyn;
+                        }
+                    }
+                }
+            }
         }
         else UE_LOG(LogTemp, Warning, TEXT("RMUC_BASE_DART_HEAD_UNAVAILABLE team=%d; refresh -BaseArmorOnly assets"), Team);
         for (int32 Index = 0; Index < BasePanelsPerTeam; ++Index)
@@ -1253,32 +1695,57 @@ int32 FRMUCFieldDeviceVisuals::BindRuneLights(AActor& DeviceOwner, UStaticMeshCo
                 Geometry.Triangles.Reset();
             };
 
-            // The active target face shows the rings and radial marks of the rule diagram.
-            Geometry.AddRing(2., 3.5);
-            Geometry.AddRing(6., 7.5);
-            Geometry.AddRing(12., 13.5);
-            Geometry.AddStrip({PlateRadiusCm - 14.5, 0.}, {PlateRadiusCm - 6.5, 0.}, 1.4);
-            Geometry.AddStrip({PlateRadiusCm + 6.5, 0.}, {PlateRadiusCm + 14.5, 0.}, 1.4);
-            Geometry.AddStrip({PlateRadiusCm, -14.5}, {PlateRadiusCm, -6.5}, 1.4);
-            Geometry.AddStrip({PlateRadiusCm, 6.5}, {PlateRadiusCm, 14.5}, 1.4);
+            // Figure 5-21 uses outer diameters 70, 150 and 270 mm and a 20 mm band.
+            Geometry.AddRing(1.5, 3.5);
+            Geometry.AddRing(5.5, 7.5);
+            Geometry.AddRing(11.5, 13.5);
+            Geometry.AddTargetSpokes();
             AddSection(RuneTargetSection);
 
-            Geometry.AddRing(.9, 2.2);
             Geometry.AddRing(14.2, 15.);
-            AddSection(RuneFullSection);
+            AddSection(RuneHitRimSection);
+            Geometry.AddRing(2.4, 3.5);
+            AddSection(RuneSuccessCentreSection);
+
+            constexpr double ArmStart = 15.4;
+            constexpr double ArmEnd = 55.;
+            constexpr double RailBend = 33.8;
+            const auto RailOffset = [](double Radius)
+            {
+                // Front rails on the checksum-pinned rotor CAD, sampled in the .331 m face.
+                return Radius <= RailBend ? FMath::Lerp(5.75, 18.55, (Radius - ArmStart) / (RailBend - ArmStart))
+                    : FMath::Lerp(18.55, 17.35, (Radius - RailBend) / (ArmEnd - RailBend));
+            };
+            const auto AddRailSpan = [&](double Start, double End)
+            {
+                if (End <= Start) return;
+                for (const double Side : {-1., 1.})
+                    Geometry.AddStrip({Start, RailOffset(Start) * Side}, {End, RailOffset(End) * Side}, 2.05);
+            };
+            const auto AddRails = [&](double Start, double End)
+            {
+                AddRailSpan(Start, FMath::Min(RailBend, End));
+                AddRailSpan(FMath::Max(RailBend, Start), End);
+            };
+            Geometry.AddStrip({ArmStart, 0.}, {ArmEnd, 0.}, 6.);
+            AddSection(RuneSolidArmSection);
+            AddRails(ArmStart, ArmEnd);
+            AddSection(RuneHitRailsSection);
 
             for (int32 Segment = 0; Segment < RuneFlowCount; ++Segment)
             {
-                const double Radius = 19. + 7. * Segment;
-                Geometry.AddStrip({Radius, -2.7}, {Radius + 3.4, 0.}, 1.15);
-                Geometry.AddStrip({Radius + 3.4, 0.}, {Radius, 2.7}, 1.15);
+                const double Radius = 17.8 + 4.1 * Segment;
+                Geometry.AddStrip({Radius, -2.35}, {Radius + 2.65, 0.}, .85);
+                Geometry.AddStrip({Radius + 2.65, 0.}, {Radius, 2.35}, .85);
                 AddSection(RuneFlowSection + Segment);
             }
+            // Only the lit length grows in the large-rune progress graphic.
             for (int32 Segment = 0; Segment < RuneProgressCount; ++Segment)
             {
-                const double Start = 16. + 7.5 * Segment;
-                for (const double Side : {-1., 1.})
-                    Geometry.AddStrip({Start, 5. * Side}, {Start + 6.6, 5. * Side}, 1.4);
+                const double Start = FMath::Lerp(ArmStart, ArmEnd, double(Segment) / RuneProgressCount);
+                const double End = FMath::Lerp(ArmStart, ArmEnd, double(Segment + 1) / RuneProgressCount);
+                Geometry.AddStrip({Start, 0.}, {End, 0.}, 6.);
+                AddRails(Start, End);
                 AddSection(RuneProgressSection + Segment);
             }
             Mesh->RegisterComponent();
@@ -1288,7 +1755,7 @@ int32 FRMUCFieldDeviceVisuals::BindRuneLights(AActor& DeviceOwner, UStaticMeshCo
 }
 
 void FRMUCFieldDeviceVisuals::UpdateRune(double AngleRad, double MatchSeconds,
-    const FRMUCRuneFaceVisualState& Red, const FRMUCRuneFaceVisualState& Blue)
+    const FRMUCRuneFaceVisualState& Red, const FRMUCRuneFaceVisualState& Blue, bool bComparePriorBlueLamp)
 {
     UStaticMeshComponent* Rotor = Rune.Get();
     if (!Rotor || !Platform.IsValid() || !FMath::IsFinite(AngleRad) || !FMath::IsFinite(MatchSeconds)) return;
@@ -1302,9 +1769,12 @@ void FRMUCFieldDeviceVisuals::UpdateRune(double AngleRad, double MatchSeconds,
     for (int32 Team = 0; Team < 2; ++Team)
     {
         const auto& Face = *Faces[Team];
+        const bool bPriorBlueLamp = Team == 1 && bComparePriorBlueLamp;
         const FLinearColor TeamColor = Team == 0
-            ? FLinearColor(1.f, .065f, .019f) : FLinearColor(.008f, .032f, .70f);
-        const float Breath = .68f + .32f * static_cast<float>(FMath::Sin(2. * PI * (1.4 * MatchSeconds + .33 * Team)));
+            ? FLinearColor(1.f, .075f, .022f)
+            : (bPriorBlueLamp ? FLinearColor(.008f, .032f, .70f) : FLinearColor(.012f, .30f, .95f));
+        const float LampLevel = bPriorBlueLamp
+            ? .68f + .32f * static_cast<float>(FMath::Sin(2. * PI * (1.4 * MatchSeconds + .33))) : 1.f;
         const double Wave = FMath::Frac(MatchSeconds / .68 + Team * .41);
         const int32 Progress = Face.bBig && !Face.bActivated ? FMath::Clamp(Face.Groups, 0, RuneProgressCount) : 0;
         const bool bLightsOff = Face.bBlanked || bNewMatch;
@@ -1316,8 +1786,8 @@ void FRMUCFieldDeviceVisuals::UpdateRune(double AngleRad, double MatchSeconds,
         };
         if (auto* Hub = RuneHubLamps[Team].Get())
         {
-            const float Goal = Face.bActivated || Face.Targets != 0 || Face.Confirmed != 0 ? 1.f : 0.f;
-            const float Intensity = Blend(RuneHubIntensity[Team], Goal);
+            const float Goal = Face.bActivated || Face.bInAttempt ? 1.f : 0.f;
+            const float Intensity = bNewMatch ? 0.f : FMath::Lerp(RuneHubIntensity[Team], Goal, Fade);
             if (Intensity != RuneHubIntensity[Team])
             {
                 Hub->SetVectorParameterValue(PaintTintParameter, FMath::Lerp(RuneNeutralHub, TeamColor, Intensity));
@@ -1330,15 +1800,17 @@ void FRMUCFieldDeviceVisuals::UpdateRune(double AngleRad, double MatchSeconds,
         {
             FRuneArmLights& Arm = RuneLights[Team][Index];
             const int32 Bit = 1 << Index;
-            const bool bTarget = !Face.bActivated && (Face.Targets & Bit) != 0;
-            const bool bAcknowledged = !Face.bActivated && (Face.Confirmed & Bit) != 0;
-            const bool bFull = Face.bActivated || (!Face.bBig && (Face.Lit & Bit) != 0);
+            const bool bTarget = !Face.bActivated && (Face.Targets & ~Face.Confirmed & Bit) != 0;
+            const bool bSmallHit = !Face.bBig && !Face.bActivated && (Face.Lit & Bit) != 0;
+            const bool bSolidArm = Face.bActivated || bSmallHit;
             const auto SetSection = [&](int32 Section, float Desired)
             {
                 if (auto* Mat = Arm.Materials[Section].Get())
                 {
                     float& Previous = Arm.Emission[Section];
-                    const float Level = Blend(Previous, Desired);
+                    // A removed target must go dark immediately. Installed targets keep a
+                    // steady face pattern while the arrow packet travels along the arm.
+                    const float Level = bLightsOff || Desired <= 0.f ? 0.f : Blend(Previous, Desired);
                     if (FMath::IsNearlyEqual(Level, Previous, .001f)) return;
                     if ((Level > 0.f) != (Previous > 0.f))
                         if (auto* Mesh = Arm.Mesh.Get()) Mesh->SetMeshSectionVisible(Section, Level > 0.f);
@@ -1347,30 +1819,32 @@ void FRMUCFieldDeviceVisuals::UpdateRune(double AngleRad, double MatchSeconds,
                 }
             };
 
-            // An acknowledged large target stays steady while the second target keeps its flow.
-            SetSection(RuneTargetSection, bTarget ? 4.7f * Breath : (bAcknowledged ? 2.1f : 0.f));
-            SetSection(RuneFullSection, bFull ? 5.5f : 0.f);
+            SetSection(RuneTargetSection, bTarget ? 4.7f * LampLevel : 0.f);
+            SetSection(RuneHitRimSection, bSmallHit ? 3.8f : 0.f);
+            SetSection(RuneSuccessCentreSection, Face.bActivated ? 4.7f : 0.f);
+            SetSection(RuneSolidArmSection, bSolidArm ? 5.5f : 0.f);
+            SetSection(RuneHitRailsSection, bSmallHit ? 5.5f : 0.f);
             for (int32 Segment = 0; Segment < RuneFlowCount; ++Segment)
             {
                 const double Phase = double(Segment) / RuneFlowCount;
                 const double Separation = FMath::Abs(Wave - Phase);
                 const double Pulse = FMath::Clamp(1. - FMath::Min(Separation, 1. - Separation) / .36, 0., 1.);
-                const float Strength = .16f + 5.8f * static_cast<float>(Pulse * Pulse * (3. - 2. * Pulse));
-                SetSection(RuneFlowSection + Segment, bTarget ? Breath * Strength : 0.f);
+                const float Envelope = static_cast<float>(Pulse * Pulse * (3. - 2. * Pulse));
+                const float Strength = bPriorBlueLamp ? .16f + 5.8f * Envelope : .28f + 5.2f * Envelope;
+                SetSection(RuneFlowSection + Segment, bTarget ? Strength * LampLevel : 0.f);
             }
             for (int32 Segment = 0; Segment < RuneProgressCount; ++Segment)
-                SetSection(RuneProgressSection + Segment, Segment < Progress ? 3.8f : 0.f);
+                SetSection(RuneProgressSection + Segment, !bTarget && Segment < Progress ? 3.8f : 0.f);
 
             constexpr float FullTrimLighting = 3.8f;
-            const float TargetTrimLighting = bFull ? FullTrimLighting :
-                (bAcknowledged ? 1.4f : (bTarget ? 1.3f * Breath : 0.f));
-            const float CadLevel = Blend(Arm.CadEmission, TargetTrimLighting);
+            const float CadLevel = Face.bActivated ? Blend(Arm.CadEmission, FullTrimLighting) : 0.f;
             const float Near = FMath::Max(Arm.Emission[RuneFlowSection], Arm.Emission[RuneProgressSection]);
             const float Far = FMath::Max(Arm.Emission[RuneFlowSection + 3], Arm.Emission[RuneProgressSection + 3]);
-            const float FaceLight = FMath::Max(Arm.Emission[RuneTargetSection], Arm.Emission[RuneFullSection]);
+            const float FaceLight = FMath::Max3(Arm.Emission[RuneTargetSection], Arm.Emission[RuneHitRimSection],
+                Arm.Emission[RuneSuccessCentreSection]);
             const float Illumination[] = {
-                1.8f * Near + .55f * Arm.Emission[RuneFullSection],
-                1.8f * Far + .65f * Arm.Emission[RuneFullSection],
+                1.8f * Near + .55f * Arm.Emission[RuneSolidArmSection],
+                1.8f * Far + .65f * Arm.Emission[RuneSolidArmSection],
                 3.2f * FaceLight
             };
             for (int32 I = 0; I < UE_ARRAY_COUNT(Illumination); ++I)
@@ -1406,9 +1880,13 @@ bool FRMUCFieldDeviceVisuals::GetRuneFixtureFace(bool bRed, int32 Index, FTransf
 FRMUCRuneLampEvidence FRMUCFieldDeviceVisuals::GetRuneLampEvidence(bool bRed) const
 {
     FRMUCRuneLampEvidence Evidence;
+    const int32 Team = bRed ? 0 : 1;
+    Evidence.bHubOn = RuneHubIntensity[Team] > .015f;
     double FlowTotal = 0.;
-    for (const FRuneArmLights& Arm : RuneLights[bRed ? 0 : 1])
+    for (int32 Index = 0; Index < NumPlates; ++Index)
     {
+        const FRuneArmLights& Arm = RuneLights[Team][Index];
+        const int32 Bit = 1 << Index;
         for (const auto& Candidate : Arm.NearbyLights)
             if (const auto* Light = Candidate.Get(); Light && Light->IsVisible() && Light->Intensity > .001)
                 ++Evidence.ActivePointLights;
@@ -1422,10 +1900,16 @@ FRMUCRuneLampEvidence FRMUCFieldDeviceVisuals::GetRuneLampEvidence(bool bRed) co
             return double(FMath::Max3(Color.R, Color.G, Color.B));
         };
         Evidence.Plate = FMath::Max(Evidence.Plate, Level(RuneTargetSection));
-        Evidence.FullArm = FMath::Max(Evidence.FullArm, Level(RuneFullSection));
+        Evidence.FullArm = FMath::Max(Evidence.FullArm, Level(RuneSolidArmSection));
+        if (Level(RuneTargetSection) > 0.) Evidence.TargetMask |= Bit;
+        if (Level(RuneHitRimSection) > 0.) Evidence.HitRimMask |= Bit;
+        if (Level(RuneHitRailsSection) > 0.) Evidence.HitRailsMask |= Bit;
+        if (Level(RuneSuccessCentreSection) > 0.) Evidence.SuccessCentreMask |= Bit;
+        if (Level(RuneSolidArmSection) > 0.) Evidence.FullArmMask |= Bit;
         for (int32 Segment = 0; Segment < RuneFlowCount; ++Segment)
         {
             const double Glow = Level(RuneFlowSection + Segment);
+            if (Glow > 0.) Evidence.FlowMask |= Bit;
             Evidence.Flow = FMath::Max(Evidence.Flow, Glow);
             Evidence.FlowMoment += Glow * (Segment + .5) / RuneFlowCount;
             FlowTotal += Glow;
@@ -1437,6 +1921,7 @@ FRMUCRuneLampEvidence FRMUCFieldDeviceVisuals::GetRuneLampEvidence(bool bRed) co
             Evidence.Progress = FMath::Max(Evidence.Progress, Glow);
             if (Glow > .25) ++VisibleProgress;
         }
+        Evidence.ProgressByArm[Index] = VisibleProgress;
         Evidence.ProgressSegments = FMath::Max(Evidence.ProgressSegments, VisibleProgress);
     }
     if (FlowTotal > 0.) Evidence.FlowMoment /= FlowTotal;

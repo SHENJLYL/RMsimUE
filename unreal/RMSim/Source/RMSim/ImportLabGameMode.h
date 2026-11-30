@@ -73,9 +73,12 @@ public:
     void DrawRefereeHud(AHUD* Hud, UCanvas* Canvas) const;
     bool DrawDartBlackout(AHUD* Hud, UCanvas* Canvas) const;
     bool GetGunWorldPoint(FVector& OutPoint) const;
+    bool GetManualAimTargetWorldPoint(FVector& OutPointCm, double& OutDistanceCm) const;
     bool GetMapOverviewFrame(FMapOverviewFrame& OutFrame) const;
     bool IsControlHudVisible() const { return bReady && !bProbeActive; }
-    bool IsGunReticleVisible() const { return bSightMode && !bFreeLook; }
+    bool IsGunReticleVisible() const { return bSightMode && !bFreeLook && !bCommanderSeatMode && !bDartOnlyTestMode && !bRosControl && !bRosAimControl; }
+    bool IsManualAimLocked() const { return bManualAimTrackingActive && !bFreeLook && !bCommanderSeatMode && !bDartOnlyTestMode && !bRosControl && !bRosAimControl; }
+    bool UsesInfantryFpvManualAim() const;
     // Read the same native epoch/deadline as the pacer after a complete world tick.
     bool GetMujocoRenderDeadline(double& OutWallDeadline,double& OutSolverSeconds,
         double& OutStepSeconds,uint64& OutGeneration) const;
@@ -85,12 +88,26 @@ private:
     UPROPERTY() ATrainingRange* Training = nullptr;
     UPROPERTY() ARMUCGameReferee* Referee = nullptr;
     UPROPERTY() URosBridgeComponent* RosBridge=nullptr;
+    UPROPERTY() URosBridgeComponent* ManualAimBridge=nullptr;
     UPROPERTY() TArray<URosBridgeComponent*> RosBridges;
     TSharedPtr<FGpuLidarScene> GpuLidar;
     UPROPERTY() UWTFoliageCrushComponent* SoftFoliage=nullptr;
     UPROPERTY() UWTGeneratedCollisionComponent* GeneratedCollision=nullptr;
     bool bRosBridgeEnabled=false,bRosControl=false,bRosAimControl=false;
     bool bPhysicalMatch = false;
+    bool bDartOnlyTestMode = false;
+    bool bCommanderSeatMode = false;
+    FString CommanderTeam = TEXT("red");
+    enum class ECommanderCamMode : uint8 { TopDown, VehicleSpectate, RadarStand };
+    ECommanderCamMode CommanderCamMode = ECommanderCamMode::TopDown;
+    int32 CommanderSpectateIndex = 0;
+    double CommanderSpectateDistCm = 320.0;
+    FVector CommanderOverviewPosCm = FVector(0., 0., 760.);
+    double CommanderOverviewYawDeg = 0.;
+    double CommanderRadarYawOffsetDeg = 0.;
+    double CommanderRadarPitchOffsetDeg = 0.;
+    float CommanderRadarFovDeg = 62.0f;
+    FString ActiveCommanderCamLabel = TEXT("棚内全局俯视");
     bool bBridgeControlsOpponent = false;
 #if WITH_DEV_AUTOMATION_TESTS
     bool bMatchOpponentGyroFixture = false;
@@ -104,6 +121,8 @@ private:
     struct FMatchSeatSpec
     {
         FString Team;
+        FString VehicleId;
+        FString MeshRigFile; // Optional per-seat rig override; defaults to primary ContactRigFile
         int32 RobotNumber = 7;
         FString Control;
         FName ArmorSticker;
@@ -243,12 +262,14 @@ private:
     uint64 ChaseViewGeneration = 0;
     double ChasePivotHeightCm = 120.0;
     double ScopeBaseFov = 30.0;
+    double InfantryFpvFov = 65.0;
     double MouseSensitivity = 0.04; // Degrees per raw count; FOV scaling is applied exactly once.
     double GimbalYawSpeedDeg = 540.0;
     double GimbalPitchSpeedDeg = 360.0;
     bool bSightMode = false;
     bool bSightZoom = false;
     bool bFreeLook = false;
+    bool bManualAimTrackingActive = false;
     bool bHadInputFocus = false;
     bool bAimTargetValid = false;
     // Manual observation holds a world direction, never a hit object's position.

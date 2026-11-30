@@ -8,7 +8,7 @@ import time
 import unittest
 
 from rmsim_bridge.protocol import PacketReader, ProtocolError, command_packet, motor_packet, aim_packet, hold_aim, intrinsics, validate_state, MAX_IMAGE, MAX_JSON
-from rmsim_bridge.protocol import match_ammo_purchase_packet
+from rmsim_bridge.protocol import manual_target_packet, match_ammo_purchase_packet, match_rune_activate_packet
 from rmsim_bridge.transport import LoopbackClient
 
 
@@ -44,6 +44,25 @@ class ProtocolTests(unittest.TestCase):
         for invalid_mode in (0, 3, True, 1.0):
             with self.assertRaises(ProtocolError):
                 match_ammo_purchase_packet(current, 4, 'aim_sentry', invalid_mode)
+
+    def test_match_rune_activate_uses_simulator_seat_and_active_referee(self):
+        current = state()
+        with self.assertRaises(ProtocolError):
+            match_rune_activate_packet(current, 5, 'aim_sentry', 1)
+        current['drive'] = {'match_autonomy': True}
+        current['referee'] = {'game_status': {'game_progress': 3}}
+        with self.assertRaises(ProtocolError):
+            match_rune_activate_packet(current, 5, 'aim_sentry', 1)
+        current['referee']['game_status']['game_progress'] = 4
+        result = json.loads(match_rune_activate_packet(current, 5, 'aim_sentry', 1))
+        self.assertEqual(result, dict(
+            v=1, kind='match_rune_activate', session='run-one', epoch=1, seq=5,
+            stamp_ns=1_000_000_000, frame_id='aim_sentry/base_link', rune_request=1,
+        ))
+        self.assertEqual(len(result), 8)
+        for invalid_req in (0, 2, True, 1.0):
+            with self.assertRaises(ProtocolError):
+                match_rune_activate_packet(current, 5, 'aim_sentry', invalid_req)
 
     def test_optional_map_identity_is_strict(self):
         value=state();value['map']={'id':'import_lab','kind':'rm_flat_map','source_md5':'a'*32}
@@ -155,6 +174,20 @@ class ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(k[0], 640.)
         self.assertAlmostEqual(k[4], 640.)
         self.assertEqual((k[2], k[5]), (640., 360.))
+
+    def test_manual_target_packet_validation(self):
+        current = state()
+        raw = manual_target_packet(current, 7, 1_000_000_000, 0.35, -0.05, 4.2, visible=True)
+        payload = json.loads(raw)
+        self.assertEqual(payload['kind'], 'manual_target')
+        self.assertEqual(len(payload), 11)
+        self.assertEqual((payload['visible'], payload['armor_dist_m']), (1, 4.2))
+        hidden = json.loads(manual_target_packet(current, 8, 1_000_000_000, 0., 0., 0., visible=False))
+        self.assertEqual(hidden['visible'], 0)
+        with self.assertRaises(ProtocolError):
+            manual_target_packet(current, 9, 1_000_000_000, 4.0, 0., 3.0, visible=True)
+        with self.assertRaises(ProtocolError):
+            manual_target_packet(current, 10, 1_000_000_000, 0.0, 0., 0.05, visible=True)
 
 
 class TransportTests(unittest.TestCase):

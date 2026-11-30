@@ -270,7 +270,15 @@ bool ValidateRuntimeBindings(const TSharedPtr<FJsonObject>& Manifest,const FStri
             Path=FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectContentDir(),Package.Mid(6)+TEXT(".uasset")));
             if(Role==TEXT("vehicle_collision"))VehicleAssets.Add(Asset);else MapAssets.Add(Asset,Sha);
         }
-        else if(Role!=TEXT("mujoco_backend")&&Role!=TEXT("model_mesh"))return Fail(TEXT("unsupported role: ")+Role);
+        else if(Role==TEXT("mujoco_backend"))
+        {
+            if(!FPaths::FileExists(Path))
+            {
+                const FString RelBackend=FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::GetPath(FPaths::GetPath(XmlPath)),TEXT("backend.json")));
+                if(FPaths::FileExists(RelBackend))Path=RelBackend;
+            }
+        }
+        else if(Role!=TEXT("model_mesh"))return Fail(TEXT("unsupported role: ")+Role);
         const FString Key=Role+TEXT("|")+(Asset.IsEmpty()?(Role==TEXT("model_mesh")?Path:TEXT("")):Asset);
         if(Seen.Contains(Key))return Fail(TEXT("duplicate role/asset: ")+Key);Seen.Add(Key);
         if(Path.IsEmpty())return Fail(TEXT("actual source path absent: ")+Role);
@@ -556,6 +564,9 @@ struct FMujocoVehicleDynamics::FImplementation
     double TimingWindowStart = 0;
     struct FServo { int32 Joint = -1, Actuator = -1, Slot = 0; double Kp = 0, Kd = 0, Limit = 0; };
     TMap<FString, FServo> Servos;
+    struct FWorldGimbalTarget { bool bEnabled = false; FVector DirRos = FVector(1.0, 0.0, 0.0); };
+    FCriticalSection WorldGimbalMutex;
+    FWorldGimbalTarget WorldGimbal[kMaxMatchVehicles];
     struct FImpactContact
     {
         FVector Point = FVector::ZeroVector, IntoObstacle = FVector::ZeroVector, ForceOnVehicle = FVector::ZeroVector;
@@ -1598,6 +1609,25 @@ bool FMujocoVehicleDynamics::SetServoTrajectory(const FString& Part, double Posi
 #endif
 }
 
+void FMujocoVehicleDynamics::SetWorldGimbalStabilization(bool bEnabled, const FVector& WorldDirUE)
+{
+#if RMSIM_WITH_MUJOCO
+    auto& Owner = World();
+    const int32 Slot = VehicleSlot();
+    if (!Owner.Impl || Slot < 0 || Slot >= kMaxMatchVehicles) return;
+    FScopeLock Lock(&Owner.Impl->WorldGimbalMutex);
+    auto& Target = Owner.Impl->WorldGimbal[Slot];
+    if (!bEnabled || WorldDirUE.ContainsNaN() || WorldDirUE.IsNearlyZero(1.e-6))
+    {
+        Target.bEnabled = false;
+        return;
+    }
+    const FVector DirUE = WorldDirUE.GetSafeNormal();
+    Target.DirRos = FVector(DirUE.X, -DirUE.Y, DirUE.Z);
+    Target.bEnabled = true;
+#endif
+}
+
 bool FMujocoVehicleDynamics::SetTorque(const FString& Part, double Torque)
 {
     if (SharedWorld) return SharedWorld->SetTorque(SlotPrefix(VehicleSlot()) + Part, Torque);
@@ -1981,6 +2011,62 @@ bool FMujocoVehicleDynamics::Step(double Seconds, FString& Error)
             Step.Position = FVector(Position[0], Position[1], Position[2]);
             Step.BeforeVelocity = FVector(Qvel[0], Qvel[1], Qvel[2]);
             Step.BeforeOmega = FVector(Qvel[3], Qvel[4], Qvel[5]);
+        }
+        {
+            // 1000 Hz world-space gimbal IMU stabilization: locks yaw/pitch directly to the
+            // requested world direction against live 1ms chassis spin & suspension roll/pitch.
+            FImplementation::FWorldGimbalTarget GimbalTargets[kMaxMatchVehicles];
+            bool bAnyWorldGimbal = false;
+            {
+                FScopeLock Lock(&Impl->WorldGimbalMutex);
+                for (int32 Slot = 0; Slot < MatchVehicleCount; ++Slot)
+                {
+                    GimbalTargets[Slot] = Impl->WorldGimbal[Slot];
+                    bAnyWorldGimbal |= GimbalTargets[Slot].bEnabled;
+                }
+            }
+            if (bAnyWorldGimbal)
+            {
+                auto* M = Impl->Model;
+                auto* D = Impl->Data;
+                for (int32 Slot = 0; Slot < MatchVehicleCount; ++Slot)
+                {
+                    if (!GimbalTargets[Slot].bEnabled) continue;
+                    const int32 RootJoint = Impl->RootJoints[Slot];
+                    if (RootJoint < 0) continue;
+                    const int32 RootBody = M->jnt_bodyid[RootJoint];
+                    const mjtNum* R = D->xmat + 9 * RootBody;
+                    const mjtNum WorldDir[3] = { GimbalTargets[Slot].DirRos.X, GimbalTargets[Slot].DirRos.Y, GimbalTargets[Slot].DirRos.Z };
+                    mjtNum LocalDir[3];
+                    mju_mulMatTVec3(LocalDir, R, WorldDir);
+                    const double Horiz = FMath::Sqrt(LocalDir[0] * LocalDir[0] + LocalDir[1] * LocalDir[1]);
+                    if (Horiz < 1.e-4) continue;
+                    const double DesiredYaw = FMath::Atan2(LocalDir[1], LocalDir[0]);
+                    const double DesiredPitch = -FMath::Atan2(LocalDir[2], Horiz);
+                    const int32 DofAdr = M->jnt_dofadr[RootJoint];
+                    const double BodyOmegaZ = (DofAdr >= 0 && DofAdr + 5 < M->nv) ? double(D->qvel[DofAdr + 5]) : 0.0;
+                    const FString Prefix = SlotPrefix(Slot);
+                    if (const auto* SY = Impl->Servos.Find(Prefix + YawBodyName))
+                    {
+                        const double Cur = D->qpos[M->jnt_qposadr[SY->Joint]];
+                        const double Tgt = Cur + FMath::FindDeltaAngleRadians(Cur, DesiredYaw);
+                        M->actuator_biastype[SY->Actuator] = mjBIAS_AFFINE;
+                        auto* Bias = M->actuator_biasprm + mjNBIAS * SY->Actuator;
+                        Bias[0] = 0; Bias[1] = -SY->Kp; Bias[2] = -SY->Kd;
+                        D->ctrl[SY->Actuator] = SY->Kp * Tgt + SY->Kd * (-BodyOmegaZ);
+                    }
+                    if (const auto* SP = Impl->Servos.Find(Prefix + PitchBodyName))
+                    {
+                        double Tgt = DesiredPitch;
+                        if (M->jnt_limited[SP->Joint])
+                            Tgt = FMath::Clamp(Tgt, double(M->jnt_range[2 * SP->Joint]), double(M->jnt_range[2 * SP->Joint + 1]));
+                        M->actuator_biastype[SP->Actuator] = mjBIAS_AFFINE;
+                        auto* Bias = M->actuator_biasprm + mjNBIAS * SP->Actuator;
+                        Bias[0] = 0; Bias[1] = -SP->Kp; Bias[2] = -SP->Kd;
+                        D->ctrl[SP->Actuator] = SP->Kp * Tgt;
+                    }
+                }
+            }
         }
         {
             FScopedMujocoTiming SolverTiming(*this, EMujocoTimingScope::Solver);

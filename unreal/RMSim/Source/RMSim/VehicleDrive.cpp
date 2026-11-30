@@ -142,6 +142,7 @@ void AVehicleRig::SetMatchControlEnabled(bool bChassisEnabled, bool bGimbalEnabl
         if (const FJointBinding* Joint = Joints.Find(PitchJoint))
             MujocoPitchTarget = FMath::Clamp(ManualPitch, Joint->Lower, Joint->Upper);
         MujocoYawTargetRate = MujocoPitchTargetRate = DedicatedGimbalExpiry = 0.;
+        MujocoDynamics->SetWorldGimbalStabilization(false, FVector::ForwardVector);
     }
     bMatchGimbalEnabled = bGimbalEnabled;
 }

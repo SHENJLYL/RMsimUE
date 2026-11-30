@@ -5,13 +5,17 @@
 #include "RMUCFieldRules.h"
 #include "RMUCFieldDeviceVisuals.h"
 #include "RMUCDartStation.h"
+#include "RMUCDartBallistics.h"
 #include "RMUCDartVisual.h"
 #include "RMUCRuneRules.h"
 #include "RMUCRuneClientBridge.h"
 #include "RMUCSupplyRules.h"
+#include "RMUCTechCoreRules.h"
 #include "RMUCFieldZones.h"
 #include "RMUCHighlandTraversal.h"
 #include "RMUCInfantryAI.h"
+#include "RMUCAerialRules.h"
+#include "RMUCAerialVisual.h"
 #include "Rhine3DHud.h"
 #include "RMUCGameReferee.generated.h"
 
@@ -54,6 +58,29 @@ struct FRMUCMatchRobotSpawn
     bool bAiControlled = false;
 };
 
+struct FRMUCDartOnboardFeedState
+{
+    bool bActive = false;
+    bool bFlying = false;
+    bool bSignalLost = false;
+    double FeedAgeS = 0.0;
+    double SignalLostAgeS = 0.0;
+    FVector CameraLocation = FVector::ZeroVector;
+    FRotator CameraRotation = FRotator::ZeroRotator;
+    FVector TargetWorldCm = FVector::ZeroVector;
+    bool bGreenLightDetected = false;
+    bool bUsePixelDetection = false;
+    float DetNormU = 0.5f;
+    float DetNormV = 0.5f;
+    FVector2D DetBBoxMin = FVector2D(0.5, 0.5);
+    FVector2D DetBBoxMax = FVector2D(0.5, 0.5);
+    float GreenLightConfidence = 0.f;
+    float TargetRangeM = 0.f;
+    float RudderDeg = 0.f;
+    float SpeedMps = 0.f;
+    bool bLastHit = false;
+};
+
 UCLASS()
 class RMSIM_API ARMUCGameReferee : public AActor
 {
@@ -77,7 +104,7 @@ public:
         const FVector& AimTargetWorldCm,
         bool bHasAimTarget,
         bool bHasMuzzle);
-    void DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS) const;
+    void DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS, bool bManualAimLocked = false) const;
     double GetOwnDartBlackoutRemaining() const;
     bool DrawDartBlackout(AHUD* Hud, UCanvas* Canvas) const;
     bool DartBlackoutMapScreenToWorld(const FVector2D& ViewportPixels, const FVector2D& Pixel, FVector2D& OutRos) const;
@@ -88,6 +115,7 @@ public:
     void BindRosCompetitor(AVehicleRig* Robot) { if (Robot) RosCompetitors.AddUnique(Robot); }
     bool IsRosCompetitor(const AVehicleRig* Robot) const { return Robot && RosCompetitors.Contains(const_cast<AVehicleRig*>(Robot)); }
     bool IsChassisPoweredFor(const AVehicleRig* Robot) const;
+    bool GetChassisPowerBudgetFor(const AVehicleRig* Robot, double& OutPowerLimitW, double& OutBufferEnergyJ, double& OutMeasuredPowerW) const;
     bool IsInfantryAiControlledFor(const AVehicleRig* Robot) const;
     bool IsSimMatchAutonomyActive(const AVehicleRig* Robot) const;
     bool SetSimMatchStance(const AVehicleRig* Robot, const FString& Stance);
@@ -100,15 +128,64 @@ public:
     void ToggleFriendlyTeam();
     void InjectSelfArmorHit(int32 ArmorId = 0, int32 Damage = 20);
     FString RequestClientRune(AVehicleRig* Vehicle);
+    int32 GetVisualRuneMode(const AVehicleRig* Vehicle, bool& bRed, bool* bLampsBlanked = nullptr) const;
+    bool SuggestVirtualRunePath(const FVector& Start, const FVector& End, FVector& Velocity) const;
     FString RequestInfantryClientRune(bool bRed, int32 RobotNumber);
     TSharedRef<FJsonObject> RuneClientState() const;
     void RequestOwnDartGate();
     void ToggleOwnDartTray();
     void CycleOwnDartTarget();
+    void DrawDartBlackoutSnow(AHUD* Hud, UCanvas* Canvas, double RemainingSeconds) const;
+    void SetDartOnlyTestMode(bool bEnabled);
+    bool IsDartOnlyTestMode() const { return bDartOnlyTestMode; }
+    void SetCommanderSeatActive(bool bActive, bool bRedTeam);
+    bool IsCommanderSeatActive() const { return bCommanderSeatActive; }
+    void SetDartSeatOccupied(bool bRed, bool bOccupied);
+    bool IsDartSeatOccupied(bool bRed) const { return bDartSeatOccupied[bRed ? 0 : 1]; }
+    void ApplyExternalDartCommand(bool bRed, const TSharedPtr<FJsonObject>& Cmd);
+    TSharedRef<FJsonObject> GetDartTelemetryJson(bool bRed) const;
+    bool GetDartCameraPose(bool bRed, int32 CameraIndex, FVector& OutLocation, FRotator& OutRotation,
+        float& OutFov, FString& OutLabel) const;
+    bool GetActiveOnboardDartFeed(bool bRed, FRMUCDartOnboardFeedState& OutFeed) const;
+    void DrawOnboardDartCameraOverlay(AHUD* Hud, UCanvas* Canvas, const FRMUCDartOnboardFeedState& Feed) const;
+    void DrawCommanderHud(AHUD* Hud, UCanvas* Canvas, const FString& ActiveCameraLabel) const;
+    void SetCommanderCameraLabel(const FString& Label) { CommanderCameraLabel = Label; }
+    void GetFriendlyRobots(TArray<AVehicleRig*>& OutVehicles, TArray<int32>& OutNumbers) const;
     void RequestOwnAmmoPurchase();
     void RequestSentryAmmoPurchase(const AVehicleRig* Vehicle, bool bRemote);
+    void RequestOwnRemoteHeal();
+    bool RequestRemoteHealFor(const AVehicleRig* Vehicle);
+    bool RequestTechCoreAssembly(bool bRed, int32 Level);
+    bool RequestAmmo42mmPurchase(bool bRed, bool bRemote);
+    int32 GetTeamLevelCap(bool bRed) const { return TechCoreRules.TeamLevelCap(bRed ? 0 : 1); }
+    int32 GetTeamTechCoreLevel(bool bRed) const { return TechCoreRules.Get(bRed ? 0 : 1).MaxCompletedLevel; }
+    int32 GetTeamTechCoreCoinsPer10s(bool bRed) const { return TechCoreRules.Get(bRed ? 0 : 1).CoinsPer10s; }
+    int32 GetTeamPermanentDefencePct(bool bRed) const { return TechCoreRules.PermanentDefencePercent(bRed ? 0 : 1); }
+    bool Is42mmDamageMasked(bool bRed) const { return Heavy42mmMasks[bRed ? 0 : 1].IsMasked(MatchElapsedSeconds); }
+    // RMUC 2027 §5.7.4 Game-ified Radar Tactical Controls (no multi-GPU vision/robot-link overhead; §5.2 Adaptive Armor deferred)
+    bool RequestRadarDoubleVulnerability(bool bRed);
+    bool RequestRadarJammerUpgrade(bool bRed);
+    bool RequestRadarJammerAction(bool bRed);
+    bool RequestOwnRadarDoubleVulnerability() { return RequestRadarDoubleVulnerability(bFriendlyRed); }
+    bool RequestOwnRadarJammerUpgrade() { return RequestRadarJammerUpgrade(bFriendlyRed); }
+    bool RequestOwnRadarJammerAction() { return RequestRadarJammerAction(bFriendlyRed); }
+    bool IsCommanderDecrypting() const { return CommanderDecryptPuzzle.bActive; }
+    void SubmitCommanderDecryptDir(ERMUCDecryptDir Dir);
+    void SubmitCommanderDecryptConfirm();
+    void AbortCommanderDecrypt();
+    const FRMUCRadarRules& GetRadarRules() const { return RadarRules; }
+    const FRMUCRadarDecryptionPuzzle& GetCommanderDecryptPuzzle() const { return CommanderDecryptPuzzle; }
+    // RMUC 2027 §§3.2.1/4.3.2.2/5.1.1/7.2.2.3 Autonomous Micro-Aerial System (fully autonomous; no operator launch/recall toggle)
+    const FRMUCAerialSystemRules& GetAerialRules() const { return AerialRules; }
+    static FVector GetRadarStandLocationCm(bool bRed) { return bRed ? FVector(1360.0, 0.0, 380.0) : FVector(-1360.0, 0.0, 380.0); }
+    static FRotator GetRadarStandRotation(bool bRed) { return bRed ? FRotator(-16.0, 180.0, 0.0) : FRotator(-16.0, 0.0, 0.0); }
+    bool IsLocalHumanVehicleSeat() const
+    {
+        return !bCommanderSeatActive && !bDartOnlyTestMode && OwnSlot() &&
+            !OwnSlot()->bAiControlled && !IsRosCompetitor(Rig);
+    }
     // Consumes only an already confirmed virtual detector event.
-    bool ConfirmDartDetector(bool bRed, ERMUCDartTarget Target);
+    bool ConfirmDartDetector(bool bRed, ERMUCDartTarget Target, bool bPhysicalArrival = false);
     void ToggleDebugOverlay() { bShowDebugOverlay = !bShowDebugOverlay; }
     bool IsDebugOverlayVisible() const { return bShowDebugOverlay; }
 
@@ -120,6 +197,7 @@ public:
     bool IsOwnAlive() const { return GetOwnHp() > 0; }
     bool IsChassisPowered() const { return IsChassisPoweredFor(Rig); }
     bool IsShooterLocked() const { return Own().ShooterLocked(); }
+    double GetOwnChassisBufferEnergyJ() const { return Own().ChassisBufferEnergyJ; }
     bool IsFpvVideoCut() const { return IsFpvVideoCutFor(Rig); }
     bool RequestInstantRespawn();
     int32 GetInstantRespawnCost() const;
@@ -218,11 +296,29 @@ private:
     static constexpr int32 BaseMaxHp = FRMUCFieldRules::BaseMaxHp;
     FRMUCFieldRules FieldRules;
     FRMUCRuneRules RuneRules;
+    FRMUCTechCoreRules TechCoreRules;
+    FRMUCRadarRules RadarRules;
+    FRMUCRadarDecryptionPuzzle CommanderDecryptPuzzle;
+    FRMUCAerialSystemRules AerialRules;
+    FRMUCAerialVisualSystem AerialVisuals;
+    void StepAerialSystem(double DeltaSeconds);
+    int32 NextDecryptModeCycle = 0;
+    double RadarScanAccum = 0.0;
+    double RadarAiAccum = 0.0;
+    double RadarAiDecryptAccum[2] = { 0.0, 0.0 };
+    void HandleCommanderDecryptOutcome(ERMUCDecryptOutcome Outcome);
+    std::array<FRMUC42mmDamageMask, 2> Heavy42mmMasks;
+    std::array<FRMUCSupplyRules, 2> HeavySupplyRules;
+    std::array<int32, 2> TeamPurchasedAmmo42mm{};
+    std::array<int32, 2> TeamAllowance42mm{};
+    std::array<int32, 2> Team42mmShotsFired{};
     TUniquePtr<FRMUCRuneClientBridge> RuneClientBridge;
     FRMUCDartStation RedDart, BlueDart;
     struct FDartFlight
     {
-        FRMUCDartVisual Visual;
+        FRMUCDartVisual Visual, StagedVisual;
+        FTransform StagedPose = FTransform::Identity;
+        double StagingStartedAt = -1., HandoffStartedAt = -1.;
         FVector Start = FVector::ZeroVector, Previous = FVector::ZeroVector;
         FVector Destination = FVector::ZeroVector, DetectorStart = FVector::ZeroVector;
         FVector DetectorAnchor = FVector::ZeroVector, DetectorPosition = FVector::ZeroVector;
@@ -231,8 +327,71 @@ private:
         double PlacementStart = 0., BaseHeadOffset = 0.;
         bool bDetectorPrepared = false;
         bool bFlying = false;
+
+        // 400 Hz realistic ballistics, variable spring compression & onboard green-light rudder guidance
+        FRMUCDartFlightState PhysicsState;
+        // Nominal target preset (computed immediately on target selection, even while gate is closed)
+        double PresetPullFraction = 0.65;
+        double PresetYawOffsetDeg = 0.0;
+        double PresetPitchDeg = 0.0;
+        double PresetLaunchSpeedMps = 15.0;
+        double PresetHorizDistM = 0.0;
+        ERMUCDartTarget LastPresetTarget = ERMUCDartTarget::Outpost;
+        bool bHasPresetTarget = false;
+        double LaunchYawRad = 0.0;
+        // Real physical laser rangefinder + optical angle measurement (populated after gate opens)
+        bool bLaserValid = false;
+        double LaserSlantDistM = 0.0;
+        double LaserHorizDistM = 0.0;
+        double LaserMeasuredYawDeg = 0.0;
+        double LaserMeasuredPitchDeg = 0.0;
+        FVector LaserHitPointCm = FVector::ZeroVector;
+        double LaserLastValidAt = -10.0;
+        double NextLauncherOpticsAt = -1.0;
+        // Real onboard 525nm camera pixel-level detection state (used for terminal visual guidance)
+        FRMUCDartVisionMeasurement LastVisionMeas;
+        bool bUseRealVisionForShot = false;
+        double NextFlightVisionAt = -1.0;
+        double LastVisionNormU = 0.5;
+        double LastVisionNormV = 0.5;
+        FVector2D LastVisionBBoxMin = FVector2D(0.5, 0.5);
+        FVector2D LastVisionBBoxMax = FVector2D(0.5, 0.5);
+        int32 LastVisionPixels = 0;
+
+        double TargetPullFraction = 1.0;
+        double TargetYawOffsetDeg = 0.0;
+        double CurrentYawOffsetDeg = 0.0;
+        double PlannedLaunchSpeedMps = 20.0;
+        double TargetHorizDistM = 0.0;
+        FString LaserFilterLabel = TEXT("预设就位 // 待开闸激光测距");
+        double CameraFeedStartedAt = -10.0;
+        bool bCameraFeedWasActive = false;
+        int32 PendingManualLaunches = 0;
+        double MovingTargetPhaseRad = 0.0;
+        double PhysicsAccumSeconds = 0.0;
+        bool bUseRealBallistics = true;
+        bool bGuidanceEnabledForShot = true;
+        FVector LastImpactErrorCm = FVector::ZeroVector;
+        bool bLastShotHit = false;
+        int32 TotalShotsFired = 0;
+        int32 TotalShotsHit = 0;
+        double ImpactedAt = -10.0;
+        FVector LastOnboardCamPos = FVector::ZeroVector;
+        FRotator LastOnboardCamRot = FRotator::ZeroRotator;
+        TArray<FVector> DebugTrailPoints;
     };
     std::array<FDartFlight, 2> DartFlights;
+    FRMUCDartBallisticParams DartBallistics;
+    bool bDartBallisticsLoaded = false;
+    bool bDartOnlyTestMode = false;
+    bool bCommanderSeatActive = false;
+    FString CommanderCameraLabel = TEXT("棚内全局俯视");
+    bool bDartSeatOccupied[2] = {false, false};
+    TOptional<double> ExternalDartYawDeg[2];
+    TOptional<double> ExternalDartPull01[2];
+    TOptional<double> ExternalDartRudderDeg[2];
+    void LoadDartBallisticParams();
+    void StepAutoTacticalDartAI();
     void StepDartFlights();
     double DartTrayFraction[2]{};
     bool bDartTrayOut[2]{};
@@ -257,6 +416,7 @@ private:
     void StepRuneLifecycleProbe();
     void StepAmmoLedgerProbe();
     void StepFieldBoundaryProbe() const;
+    void StepEconomyTraversalProof();
     bool VerifyArmorPresentation(const FString& Directory);
     bool bLogisticsProbeTriggered = false;
     bool bOutpostRebuildProbeTriggered = false;
@@ -327,6 +487,8 @@ private:
         double BuybackPowerTimer = 0.0;
         FRMUCSupplyRules OwnLogistics;
         std::optional<EAmmoPurchaseRequest> AmmoPurchaseRequest;
+        bool bRemoteHealRequested = false;
+        bool bClaimedFirstVantageXp = false;
         uint8 LastArmorId = 0;
         ERMUCHpDeductionReason LastDeductionReason = ERMUCHpDeductionReason::ArmorHit;
         bool bHpDeducedThisStep = false;
@@ -346,8 +508,11 @@ private:
         uint8 EvCenterGainZone = 0;
         uint8 BuffRecovery = 0;
         uint8 BuffCooling = 1;
+        double BuffCoolingMultiplier = 1.0;
         uint8 BuffDefence = 0;
         uint8 BuffVulnerability = 0;
+        double RadarMarkProgress = 0.0;       // Opponent radar mark progress P in [0, 150] on this robot
+        uint8 RadarVulnerabilityPercent = 0;  // Effective radar vulnerability (0/15/20/30/40) after jammer & double-vuln
         FRMUCSentryStanceState SimStance;
         uint16 BuffAttack = 0;
         uint8 BuffRemainingEnergy = 0x32;
@@ -383,14 +548,25 @@ private:
         FRMUCFieldPointEffects PointEffects;
         bool bAiControlled = false;
         FRMUCInfantryAI InfantryAI;
+        int32 TeamLevelCap = 5;
 
         bool IsSentry() const { return RobotNumber == 7; }
         bool IsInfantry() const { return RobotNumber == 3 || RobotNumber == 4; }
-        int32 Level() const
+        static int32 LevelForExperienceTenths(int32 ExpTenths, int32 MaxLevel = 10)
         {
             static constexpr int32 Thresholds[]{5500, 11000, 16500, 22000, 27500, 33000, 38500, 44000, 50000};
-            return IsInfantry() ? 1 + int32(std::upper_bound(std::begin(Thresholds),
-                std::end(Thresholds), State.ExperienceTenths) - std::begin(Thresholds)) : 1;
+            const int32 Raw = 1 + int32(std::upper_bound(std::begin(Thresholds),
+                std::end(Thresholds), ExpTenths) - std::begin(Thresholds));
+            return FMath::Clamp(Raw, 1, FMath::Clamp(MaxLevel, 1, 10));
+        }
+        static int32 ExperienceCapForLevel(int32 MaxLevel)
+        {
+            static constexpr int32 Thresholds[]{0, 5500, 11000, 16500, 22000, 27500, 33000, 38500, 44000, 50000};
+            return Thresholds[FMath::Clamp(MaxLevel, 1, 10) - 1];
+        }
+        int32 Level() const
+        {
+            return IsInfantry() ? LevelForExperienceTenths(State.ExperienceTenths, TeamLevelCap) : 1;
         }
         // Default virtual infantry profile: HP chassis and cooling-priority turret.
         int32 MaxHp() const { return bAiControlled ? FRMUCInfantryAI::FullHp : IsSentry() ? SentryMaxHp : FMath::Min(400, 175 + Level() * 25); }
@@ -509,6 +685,9 @@ private:
 #endif
     void StepRfidAndBuffsSlot(FMatchRobotSlot& Slot, double DeltaSeconds);
     void StepPowerAndHeatSlot(FMatchRobotSlot& Slot, double DeltaSeconds);
+    void StepRadarSystem(double DeltaSeconds);
+    void StepRadarAutoCommander();
+    ERMUCRadarSampleQuality EvaluateRadarLosSample(bool bRadarRed, const AVehicleRig& Target) const;
     void RespawnSlot(FMatchRobotSlot& Slot, bool bBuyback);
     void StepRfidAndBuffs(FieldTeam Team, double DeltaSeconds);
     void StepPowerAndHeat(FieldTeam Team, double DeltaSeconds);
@@ -520,6 +699,9 @@ private:
     bool VerifyProjectileQueries();
     bool ApplyRobotDamage(FMatchRobotSlot& Target, FMatchRobotSlot* Attacker, int32 ArmorId, int32 RawDamage,
         ERMUCHpDeductionReason Reason);
+    void AwardInfantryExperience(FMatchRobotSlot& Slot, int32 BaseTenths, bool bApplyRuneBonus = true);
+    void SplitInfantryExperience(FieldTeam Team, int32 TotalBaseTenths, bool bApplyRuneBonus = true);
+    int32 ComputeStructureHitDamage(FieldTeam Attacker, FieldTeam Defender, int32 RawDamage, bool bDart = false) const;
     void RecordSlotHit(FMatchRobotSlot& Attacker, int32 Damage);
     bool ApplySentryDamage(FieldTeam Target, std::optional<FieldTeam> Attacker, int32 ArmorId, int32 RawDamage,
         ERMUCHpDeductionReason Reason);
@@ -529,6 +711,6 @@ private:
         int32 TargetTeam, const FString& TargetName, double BannerDurationSec = 0.0);
     FLinearColor TeamLedColor(bool bIsRed, bool bAlive, double FlashTimer) const;
     void DrawTacticalMinimap(AHUD* Hud, UCanvas* Canvas, float X, float Y, float W, float H, bool bShowRobotPositions = true) const;
-    void DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS) const;
+    void DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS, bool bManualAimLocked = false) const;
     const TCHAR* OutpostControlPhase(FieldTeam Site) const;
 };

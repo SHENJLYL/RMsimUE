@@ -150,6 +150,19 @@ bool FRMUCFieldZones::HasTraversalInterruption(const FVector& PositionM) const
         [&PositionM](const FRMUCFieldZone& Zone) { return Zone.Contains(PositionM); });
 }
 
+const FRMUCFieldZone* FRMUCFieldZones::FindTraversalZoneAt(const FVector& PositionM) const
+{
+    return TraversalInterruptions.FindByPredicate(
+        [&PositionM](const FRMUCFieldZone& Zone) { return Zone.Contains(PositionM); });
+}
+
+bool FRMUCFieldZones::IsInAssemblyZone(ERMUCFieldZoneSide Side, const FVector& PositionM) const
+{
+    const FString ExpectedId = Side == ERMUCFieldZoneSide::Red ? TEXT("red_assembly_card") : TEXT("blue_assembly_card");
+    return TraversalInterruptions.ContainsByPredicate(
+        [&ExpectedId, &PositionM](const FRMUCFieldZone& Zone) { return Zone.Id == ExpectedId && Zone.Contains(PositionM); });
+}
+
 bool FRMUCFieldZones::Load(const FString& Filename, FString& Error)
 {
     Zones.Reset();

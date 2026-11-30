@@ -462,6 +462,22 @@ bool ARMUCGameReferee::StepInfantryAISeat(FMatchRobotSlot& Slot, double DeltaSec
     if (!Muzzle || Target.Id == INDEX_NONE)
     {
         SetFlywheels(false);
+        // Keep turret pitch world-horizon stabilized even when patrolling/spinning without a visible target.
+        const FVector WorldFwd = Muzzle ? Muzzle->GetForwardVector() : Vehicle->GetActorForwardVector();
+        const FVector HorizonWorld = FVector(WorldFwd.X, WorldFwd.Y, 0.).GetSafeNormal();
+        if (!HorizonWorld.IsNearlyZero(1.e-4))
+        {
+            const FRotator LocalHorizon = Vehicle->GetActorTransform().InverseTransformVectorNoScale(HorizonWorld).Rotation();
+            const double DesiredPitch = FMath::Clamp(FMath::DegreesToRadians(-LocalHorizon.Pitch),
+                FMath::DegreesToRadians(-59.), FMath::DegreesToRadians(44.));
+            double CurYaw = 0., CurPitch = 0.;
+            Vehicle->GetGimbalTargets(CurYaw, CurPitch);
+            FString Error;
+            Vehicle->SetGimbal(CurYaw,
+                CurPitch + FMath::Clamp(DesiredPitch - CurPitch,
+                    -FMath::DegreesToRadians(240.) * DeltaSeconds, FMath::DegreesToRadians(240.) * DeltaSeconds), Error);
+            Vehicle->SetWorldGimbalDirection(HorizonWorld, true);
+        }
         return false;
     }
     // Assist in the simulated world only. The physical pellet is spawned from
@@ -469,18 +485,22 @@ bool ARMUCGameReferee::StepInfantryAISeat(FMatchRobotSlot& Slot, double DeltaSec
     const double FlightTime = FMath::Sqrt(Target.DistanceSquared) / FMath::Max(1., LaunchSpeedCmS);
     const FVector Aim = Target.Point + Target.Velocity * (.6 * FlightTime) -
         FVector(0., 0., .5 * World.GetGravityZ() * FlightTime * FlightTime);
-    const FRotator LocalAim = Vehicle->GetActorTransform().InverseTransformVectorNoScale(Aim - Eye).Rotation();
+    const FVector AimDirWorld = (Aim - Eye).GetSafeNormal();
+    const FRotator LocalAim = Vehicle->GetActorTransform().InverseTransformVectorNoScale(AimDirWorld).Rotation();
     const double Phase = .91 * Now + 1.731 * double(AI.CrewIndex);
     const double Yaw = FMath::DegreesToRadians(-LocalAim.Yaw + 2.65 * FMath::Sin(1.3 * Phase) + .4 * FMath::Sin(2.93 * Phase));
-    const double Pitch = FMath::DegreesToRadians(-LocalAim.Pitch + 2.55 * FMath::Sin(1.7 * Phase) + .35 * FMath::Cos(2.1 * Phase));
+    const double Pitch = FMath::DegreesToRadians(-LocalAim.Pitch + 0.45 * FMath::Sin(1.7 * Phase));
     double CurrentYaw, CurrentPitch;
     Vehicle->GetGimbalTargets(CurrentYaw, CurrentPitch);
     FString Error;
     Vehicle->SetGimbal(CurrentYaw + FMath::Clamp(FMath::FindDeltaAngleRadians(CurrentYaw, Yaw),
                           -UE_DOUBLE_PI * DeltaSeconds, UE_DOUBLE_PI * DeltaSeconds),
                       FMath::Clamp(CurrentPitch + FMath::Clamp(Pitch - CurrentPitch,
-                              -FMath::DegreesToRadians(120.) * DeltaSeconds, FMath::DegreesToRadians(120.) * DeltaSeconds),
+                              -FMath::DegreesToRadians(240.) * DeltaSeconds, FMath::DegreesToRadians(240.) * DeltaSeconds),
                           FMath::DegreesToRadians(-59.), FMath::DegreesToRadians(44.)), Error);
+    // Lock infantry AI turret onto world aim direction at 1000 Hz so gyro spin does not wobble the barrel.
+    const FRotator ScatterWorld = AimDirWorld.Rotation() + FRotator(0.45 * FMath::Sin(1.7 * Phase), 2.65 * FMath::Sin(1.3 * Phase), 0.);
+    Vehicle->SetWorldGimbalDirection(ScatterWorld.Vector(), true);
     const bool bCanFire = !AI.bCooling && !Robot.ShooterLocked() && Robot.ProjectileAllowance17mm > 0 &&
         Robot.BarrelHeat + HeatPerShot < Slot.HeatLimit() && Now >= AI.EngagedAt + AI.ReactionDelay;
     const bool bAligned = FVector::DotProduct(Muzzle->GetForwardVector(), (Aim - Eye).GetSafeNormal()) > .9945;

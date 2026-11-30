@@ -15,6 +15,7 @@ class ARMUCGameReferee;
 class URosAimController;
 class URosImuComponent;
 class URosLidarComponent;
+class FRMUCVisualRuneTracker;
 
 struct FRosBridgeOptions
 {
@@ -25,6 +26,7 @@ struct FRosBridgeOptions
     bool bLightweightAimCamera = false;
     bool bAllowImu = true;
     bool bAllowLidar = true;
+    bool bManualAim = false;
     double LidarRayScale = 1.0;
 };
 
@@ -43,6 +45,10 @@ public:
     URosLidarComponent* GetLidar() const { return Lidar; }
     void ResetEpoch();
     void SetOperatorBrake(bool Brake);
+    bool UpdateManualAim(bool bFirstPerson, bool bHeld, FVector& Direction);
+    bool GetManualAimArmorPoint(FVector& OutWorldPointCm, FVector& OutArmorDir, double& OutDistanceCm) const;
+    bool IsManualAimTracking() const { return bManualAim && bManualAimTracking; }
+    bool UsesDecoupledManualAim() const { return bManualAim && !PlayerViewReadback.IsValid(); }
     bool SupportsOperatorGyro() const {return bOperatorGyroAvailable;}
     void SetOperatorGyro(double RateRadS);
     FString StatusText() const;
@@ -70,6 +76,7 @@ private:
     bool bMatchAutonomy=false;
     int64 MatchStanceSequence=-1;
     int64 MatchAmmoPurchaseSequence=-1;
+    int64 MatchRuneRequestSequence=-1;
     double MatchOperatorGyroRateRadS=5.0;
     double OperatorGyroRateRadS=0.0;
     bool bNavigationFrameAvailable=false;
@@ -86,10 +93,30 @@ private:
     int64 DroppedSensorMountSamples=0;
     TArray<uint8> Inbound,Outbound,OutboundLidar;
     struct FCameraReadback;
+    class FPlayerViewReadback;
+    TSharedPtr<FPlayerViewReadback, ESPMode::ThreadSafe> PlayerViewReadback;
     TArray<TSharedPtr<FCameraReadback,ESPMode::ThreadSafe>> CameraReadbacks,FreeCameraReadbacks;
     TSharedPtr<FCameraReadback,ESPMode::ThreadSafe> OutboundCameraFrame;
     int64 CameraConnection=0,CameraReadbackMisses=0;
     bool bFpvVideoCut=false;
+    bool bManualAim = false;
+    bool bFirstPersonCamera = false;
+    bool bManualAimTracking = false;
+    TOptional<double> ManualAimHeldSince;
+    int64 ManualAimSequence = -1;
+    int64 ManualTargetSequence = -1;
+    double ManualAimStamp = -1., ManualAimReceivedAt = -1.;
+    double ManualArmorReceivedAt = -1.;
+    double ManualArmorDistanceCm = 0.;
+    bool bManualArmorVisible = false;
+    FVector ManualAimDirection = FVector::ZeroVector;
+    FVector ManualArmorDirection = FVector::ZeroVector;
+    TSharedPtr<FRMUCVisualRuneTracker> RuneVision;
+    int32 LastRuneMode=0;
+    bool bRuneAiming=false;
+    double RuneNextObservation=0.;
+    double LastRuneBlackoutTime=-1.;
+    double NextRuneDiagnostic=0.;
     double LastSimTime=0,RealTimeFactor=0,RateWindowWall=0,RateWindowSim=0;
     double StallCommandFloor=-1.,LastGameTickGapMs=0.;
     int64 GameTickStalls=0;
@@ -102,5 +129,6 @@ private:
     void SendPending();
     void ResetOutbound();
     void AdvanceCamera(double SimTime);
+    void AdvanceVirtualRune(double SimTime);
     bool QueueState(double SimTime);
 };

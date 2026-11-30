@@ -1,6 +1,0 @@
-{
-  "status": "failed",
-  "scope": "real Windows RViz mouse/buttons plus independent native ROS observer",
-  "runs": [],
-  "error": "RuntimeError('Independent observer ended before UI readiness')"
-}

@@ -118,6 +118,40 @@ struct RMSIM_API FRhine3DMapPin
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Rhine3DHud")
     FString Label = TEXT("7");
+
+    bool bRadarMarked = false;         // Enemy locked by friendly radar (P >= 100)
+    bool bRadarFriendlyTagged = false; // Friendly self-tagged by own radar (P >= 50)
+    float RadarMarkProgress = 0.0f;    // 0..150
+    int32 RadarVulnPct = 0;            // 0 / 15 / 20 / 30 / 40
+};
+
+struct FRhine3DRadarTargetRow
+{
+    FString Code;          // e.g. "S7 哨兵" / "I3 步兵"
+    float Progress = 0.0f; // 0..150
+    int32 VulnPct = 0;     // 0 / 15 / 20 / 30 / 40
+    bool bVisibleLos = false;
+    bool bAlive = true;
+};
+
+struct FRhine3DAerialDroneRow
+{
+    FString Code;            // e.g. "A1".."A4"
+    FString StateText;       // e.g. "巡飞" / "俯冲" / "返航" / "换电" / "待命" / "R48停飞"
+    float BatteryPct = 1.0f; // 0..1 (4Wh)
+    bool bAirborne = false;
+    bool bDiving = false;
+    bool bGrounded = false;
+    int32 Hits = 0;
+};
+
+struct FRhine3DAerialMapPin
+{
+    float ArenaX = 0.0f;
+    float ArenaY = 0.0f;
+    bool bIsRed = true;
+    bool bDiving = false;
+    FString Label;
 };
 
 /**
@@ -148,6 +182,58 @@ struct RMSIM_API FRhine3DHudState
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Match")
     FString DartSuppressionText;
+
+    // Commander / Dart-Only Rhine Lab Custom Console Mode
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    bool bCommanderMode = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    bool bDartOnlyMode = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    FString CommanderCameraLabel;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    FString CommanderGateText;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    FString CommanderTargetText;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    FString CommanderLaserFilterText;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    float CommanderLaserSlantM = 0.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    float CommanderDartPullPct = 0.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    float CommanderDartYawDeg = 0.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    float CommanderDartSpeedMps = 0.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    int32 CommanderDartsRemaining = 4;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    bool bCommanderGuidanceLocked = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    float CommanderRudderDeg = 0.0f;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    FString CommanderLastShotText;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Commander")
+    TArray<FString> CommanderFriendlyRows;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Match")
+    bool bDartBlackoutActive = false;
+
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Match")
+    float DartBlackoutRemainS = 0.0f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Match")
     int32 RedBaseHp = 10000;
@@ -191,7 +277,24 @@ struct RMSIM_API FRhine3DHudState
 
     int32 OwnRobotNumber = 7;
     int32 OwnLevel = 1;
+    int32 OwnTeamLevelCap = 5;
     int32 OwnExperienceTenths = 0;
+
+    // RMUC 2027 Economy, Tech Core & Remote Heal Telemetry
+    int32 RedGold = 800;
+    int32 BlueGold = 800;
+    int32 RedTechCoreLevel = 0;
+    int32 BlueTechCoreLevel = 0;
+    int32 RedTechCoreCoinsPer10s = 0;
+    int32 BlueTechCoreCoinsPer10s = 0;
+    int32 RedTeamLevelCap = 5;
+    int32 BlueTeamLevelCap = 5;
+    int32 RedPermanentDefencePct = 0;
+    int32 BluePermanentDefencePct = 0;
+    int32 RemoteHealCost = 50;
+    bool bRemoteHealAvailable = false;
+    bool bRemoteHealPending = false;
+    float RemoteHealRemainS = 0.0f;
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Own")
     bool bOwnAlive = true;
@@ -258,6 +361,14 @@ struct RMSIM_API FRhine3DHudState
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Buffs")
     bool bBuffPower = false;
 
+    int32 BuffRecoveryPct = 0;
+    int32 BuffDefencePct = 0;
+    float BuffCoolingMult = 1.0f;
+    int32 FortressCoolingBonus = 0;
+    FString TraversalBuffText;
+    bool bTraversalStacked = false;
+    bool bTraversalCooling = false;
+
     // Live tactical gain-zone status badge (e.g. "FORTRESS STANDBY // UNLOCKS AFTER OUTPOST LOSS")
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Buffs")
     FString ZoneStatusText;
@@ -318,6 +429,54 @@ struct RMSIM_API FRhine3DHudState
 
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Map")
     TArray<FRhine3DMapPin> MapPins;
+
+    // RMUC 2027 §5.7.4 Game-ified Radar Tactical Telemetry
+    bool bCommanderRadarStandView = false;
+    int32 FriendlyRadarDoubleVulnCharges = 0;
+    int32 FriendlyRadarDoubleVulnUsed = 0;
+    int32 FriendlyRadarDoubleVulnEarned = 0;
+    bool bFriendlyRadarDoubleVulnExhausted = false;
+    float FriendlyRadarDoubleVulnAccumS = 0.0f;
+    float FriendlyRadarDoubleVulnActiveS = 0.0f;
+    int32 FriendlyRadarJammerLevel = 0;
+    float FriendlyRadarJammerCooldownS = 0.0f;
+    float FriendlyRadarCounterCooldownS = 0.0f;
+    int32 EnemyRadarJammerLevel = 0;
+    float EnemyRadarDoubleVulnActiveS = 0.0f;
+    bool bFriendlyRadarSuppressed = false;
+    bool bEnemyRadarSuppressed = false;
+    float OwnEnemyRadarMarkProgress = 0.0f;
+    int32 OwnRadarVulnPct = 0;
+    TArray<FRhine3DRadarTargetRow> RadarEnemyRows;
+
+    // Active Rhine Lab 3D EM Decryption Minigame State (locks all other Commander inputs while active)
+    bool bDecryptActive = false;
+    int32 DecryptStage = 1; // 1..3
+    int32 DecryptMode = 0;  // 0=CipherSeq, 1=PhaseSync, 2=FreqMatrix
+    float DecryptTimeRemainS = 0.0f;
+    float DecryptTimeLimitS = 10.0f;
+    float DecryptErrorFlashS = 0.0f;
+    int32 DecryptSeqLen = 0;
+    int32 DecryptSeqIndex = 0;
+    TArray<uint8> DecryptSeqArrows;
+    TArray<uint8> DecryptSeqInverted;
+    int32 DecryptPhaseNeeded = 2;
+    int32 DecryptPhaseLocked = 0;
+    float DecryptPhaseCursor = 0.0f;
+    float DecryptPhaseWinCenter = 0.5f;
+    float DecryptPhaseWinWidth = 0.25f;
+    int32 DecryptFreqCount = 3;
+    int32 DecryptFreqMaxLevel = 5;
+    int32 DecryptFreqSelected = 0;
+    bool bDecryptFreqRequiresConfirm = false;
+    bool bDecryptFreqAllAligned = false;
+    TArray<int32> DecryptFreqCurrent;
+    TArray<int32> DecryptFreqTarget;
+    TArray<uint8> DecryptFreqInverted;
+
+    // RMUC 2027 Autonomous Micro-Aerial Hangar Telemetry & Minimap Aerial Pins
+    TArray<FRhine3DAerialDroneRow> CommanderAerialRows;
+    TArray<FRhine3DAerialMapPin> AerialMapPins;
 };
 
 struct FRhine3DMapCell

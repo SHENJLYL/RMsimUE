@@ -16,18 +16,14 @@
 
 #### 2.1.1 BackUpFreeSpace
 
-`BackUpFreeSpace` 插件是一个用于在机器人的导航过程中执行后退行为的插件，主要功能：
-
-1. **动态调整半径**：通过调整搜索的半径范围，机器人在限定的范围内找到足够的自由空间后退。
-2. **退回到自由空间**：机器人根据当前的代价图，找出最接近的自由空间并退回到该位置。
+`BackUpFreeSpace` 接收 Nav2 的 `BackUp` 动作，使用局部代价地图为全向底盘选择退出方向。它检查旋转车身外沿、退出路线和制动余量，并在移动时复验代价地图。
 
 **Parameters:**
 
-- `robot_radius`: 机器人半径，用于确定搜索自由空间时的范围（default：0.1 m）。
-- `max_radius`: 搜索自由空间时的最大半径范围（default：1.0 m）。
-- `service_name`: 获取代价图的服务名称（default："local_costmap/get_costmap"）。
-- `free_threshold`: 定义自由空间的阈值，即自由空间中足够数量的点才能视为有效（default：5）。
-- `visualize`: 是否启用可视化功能。启用后会在 RViz 中显示自由空间和目标位置（default：false）。
+- `backup.footprint_radius` 是含足迹填充的车身外接圆半径，单位 m。RMSim 从局部代价地图的配置生成它。
+- `max_radius` 限制单次退出距离，默认 1.0 m。
+- `local_costmap_topic` 提供局部代价地图全量更新，坐标系须与本示例的 `global_frame` 一致。
+- `visualize` 默认关闭。启用后在 RViz 显示选定的退出方向。
 
 **Example:**
 
@@ -45,6 +41,7 @@ ros__parameters:
       plugin: "nav2_behaviors/Spin"
    backup:
       plugin: "pb_nav2_behaviors/BackUpFreeSpace"
+      footprint_radius: 0.382
    drive_on_heading:
       plugin: "nav2_behaviors/DriveOnHeading"
    wait:
@@ -52,18 +49,14 @@ ros__parameters:
    assisted_teleop:
       plugin: "nav2_behaviors/AssistedTeleop"
    local_frame: odom
-   global_frame: map
+   global_frame: odom
    robot_base_frame: gimbal_yaw_fake
    transform_tolerance: 0.1
    simulate_ahead_time: 2.0
    max_rotational_vel: 1.0
    min_rotational_vel: 0.4
    rotational_acc_lim: 3.2
-   # params for pb_nav2_behaviors/BackUpFreeSpace
-   robot_radius: 0.2
-   max_radius: 3.5
-   service_name: "global_costmap/get_costmap"
-   free_threshold: 5
+   max_radius: 1.0
    visualize: True
 ```
 

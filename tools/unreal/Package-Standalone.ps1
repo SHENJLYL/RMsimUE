@@ -18,10 +18,10 @@ if ($OfflineAllInOne) {
 }
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-if (-not $EngineRoot) {
-    $EngineRoot = if ($env:UE_ROOT) { $env:UE_ROOT } else { 'E:\simulator-tools\UE_5.8' }
-}
 . (Join-Path $PSScriptRoot 'Common.ps1')
+if (-not $EngineRoot) {
+    $EngineRoot = Resolve-UnrealEngineRoot
+}
 
 function Resolve-RepoPath([string]$RawPath) {
     if ([IO.Path]::IsPathRooted($RawPath)) { return [IO.Path]::GetFullPath($RawPath) }
@@ -302,7 +302,7 @@ $reqText
 2. 双击根目录下的 Play-Simulator.cmd
 3. 比赛模式默认配置:
    - 6 车完整 RMUC 2027 3v3（红蓝 #7 全自动哨兵 + #3/#4 步兵 AI）
-   - 100% 渲染比例 + TSR + 关闭主视角 Lumen + GPU 满血雷达（200k×2）
+   - 100% 渲染比例 + TSR + 关闭主视角 Lumen + 双哨兵默认 GPU 雷达（每车每帧 20,000 槽），可选 CPU 雷达（每车每帧 5,000 槽）
    - 键位: WASD 移动 | 鼠标瞄准 | 左键发射 | 右键开镜 | C 自由视角 | F 补给/买弹 | P 跳过赛前准备
 "@
 Set-Content -LiteralPath (Join-Path $distDir 'README.txt') -Value $readme -Encoding UTF8

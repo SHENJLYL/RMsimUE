@@ -71,6 +71,7 @@ public:
     bool SetServoTarget(const FString& Part, double Position, double Velocity, bool Wrap);
     bool SetServoTrajectory(const FString& Part, double Position, double Velocity,
         bool Wrap, double AtSolverTime, double ExpiresWall);
+    void SetWorldGimbalStabilization(bool bEnabled, const FVector& WorldDirUE);
     bool SetTorque(const FString& Part, double Torque);
     bool SetForceLimit(const FString& Part, double ForceLimit);
     bool SetRootExternalWrench(const FVector& ForceWorldRosN, const FVector& TorqueWorldRosNm);

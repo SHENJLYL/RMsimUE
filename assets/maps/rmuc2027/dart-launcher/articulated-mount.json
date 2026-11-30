@@ -1,0 +1,130 @@
+{
+  "schema": "rmuc_dart_articulated_v1",
+  "source_step": "光辉2.0(1).stp",
+  "rail_dir": [
+    0.8482063700992799,
+    -4.6629367034256575e-15,
+    0.5296658887666861
+  ],
+  "rail_normal": [
+    -0.5296658887666861,
+    0.0,
+    0.8482063700992799
+  ],
+  "rail_elevation_deg": 31.98288305788487,
+  "stroke_m": 0.145,
+  "lead_screw_pitch_m": 0.004,
+  "yellow_spring_rest_length_m": 0.30000001378357494,
+  "black_spring_rest_length_m": 0.3000200119568036,
+  "latch_release_pitch_deg": -42.0,
+  "dart_seat_on_shuttle_rail_m": [
+    0.024,
+    0.0,
+    0.082
+  ],
+  "ballistics": {
+    "mass_kg": 0.285,
+    "drag_area_m2": 0.00145,
+    "glide_lift_coeff": 0.00055,
+    "min_pull_fraction": 0.35,
+    "max_pull_fraction": 1.0,
+    "min_launch_speed_mps": 10.5,
+    "max_launch_speed_mps": 19.5,
+    "speed_jitter_std_mps": 0.08,
+    "yaw_spread_std_deg": 0.42,
+    "pitch_spread_std_deg": 0.16,
+    "rudder_max_deg": 26.0,
+    "rudder_servo_tau_s": 0.022,
+    "rudder_lateral_accel_gain": 0.055,
+    "camera_fov_half_deg": 42.0,
+    "camera_max_range_m": 26.0,
+    "camera_update_hz": 40.0,
+    "guidance_nav_gain": 4.2
+  },
+  "parts": {
+    "dart_launcher_frame": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_frame.dart_launcher_frame",
+      "parent": "root",
+      "rail_aligned": false,
+      "anchor_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "node_count": 247,
+      "triangles": 568814
+    },
+    "dart_launcher_lead_screw": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_lead_screw.dart_launcher_lead_screw",
+      "parent": "root",
+      "rail_aligned": true,
+      "anchor_m": [
+        -0.02467052112884799,
+        -3.9265050760532856e-15,
+        0.38189810237429694
+      ],
+      "node_count": 1,
+      "triangles": 508
+    },
+    "dart_launcher_lead_carriage": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_lead_carriage.dart_launcher_lead_carriage",
+      "parent": "root",
+      "rail_aligned": true,
+      "anchor_m": [
+        -0.10740634443487214,
+        -4.930132240704031e-16,
+        0.37161718054720816
+      ],
+      "node_count": 47,
+      "triangles": 38625
+    },
+    "dart_launcher_latch_hook": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_latch_hook.dart_launcher_latch_hook",
+      "parent": "dart_launcher_lead_carriage",
+      "rail_aligned": true,
+      "anchor_m": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "node_count": 1,
+      "triangles": 1014
+    },
+    "dart_launcher_shuttle": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_shuttle.dart_launcher_shuttle",
+      "parent": "root",
+      "rail_aligned": true,
+      "anchor_m": [
+        0.010402801213971052,
+        -1.2544304210011608e-15,
+        0.49124896468478846
+      ],
+      "node_count": 25,
+      "triangles": 33476
+    },
+    "dart_launcher_yellow_springs": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_yellow_springs.dart_launcher_yellow_springs",
+      "parent": "root",
+      "rail_aligned": true,
+      "anchor_m": [
+        -0.2389110033669779,
+        2.2338178355513096e-16,
+        0.29214647029501617
+      ],
+      "node_count": 2,
+      "triangles": 88800
+    },
+    "dart_launcher_black_springs": {
+      "mesh_asset": "/Game/RMSim/Maps/rmuc2027/Dart/UserAssets/dart_launcher_black_springs.dart_launcher_black_springs",
+      "parent": "root",
+      "rail_aligned": true,
+      "anchor_m": [
+        0.3201410841991045,
+        -2.849959917695161e-15,
+        0.641250476745896
+      ],
+      "node_count": 2,
+      "triangles": 55120
+    }
+  }
+}

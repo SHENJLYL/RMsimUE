@@ -7,6 +7,7 @@ public class RMSim : ModuleRules
     {
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         string RepoRoot = Path.GetFullPath(Path.Combine(ModuleDirectory, "../../../.."));
+        PrivateIncludePaths.Add(Path.Combine(RepoRoot, "tools", "integration", "rmuc-rune-vision"));
         string MuJoCoPlatform = Target.Platform == UnrealTargetPlatform.Win64 ? "windows-x86_64" : "linux-x86_64";
         string MuJoCoRoot = Path.Combine(RepoRoot, "third_party", "mujoco-sdk", "4.0.1", MuJoCoPlatform);
         string MuJoCoCachedRoot = Path.Combine(RepoRoot, "third_party", "mujoco-sdk", "4.0.1-rmsim-static-world-flex.3", MuJoCoPlatform);
@@ -35,6 +36,6 @@ public class RMSim : ModuleRules
         }
         AddEngineThirdPartyPrivateStaticDependencies(Target, "FreeType2", "UElibPNG", "zlib");
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
-        PrivateDependencyModuleNames.AddRange(new[] { "Json", "ImageCore", "RenderCore", "RHI", "InputCore", "PhysicsCore", "Chaos", "Sockets", "Landscape", "Slate", "SlateCore", "Foliage", "ProceduralMeshComponent", "AudioExtensions" });
+        PrivateDependencyModuleNames.AddRange(new[] { "Json", "ImageCore", "RenderCore", "Renderer", "RHI", "InputCore", "PhysicsCore", "Chaos", "Sockets", "Landscape", "Slate", "SlateCore", "Foliage", "ProceduralMeshComponent", "AudioExtensions" });
     }
 }

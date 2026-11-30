@@ -1,11 +1,43 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-function Get-UnrealTools {
-    param([string]$EngineRoot)
-    if ([string]::IsNullOrWhiteSpace($EngineRoot)) {
-        throw 'EngineRoot is required: pass the installed UE directory explicitly. No download is attempted.'
+function Resolve-UnrealEngineRoot {
+    param([string]$EngineRoot = '')
+    if (-not [string]::IsNullOrWhiteSpace($EngineRoot)) {
+        return $EngineRoot
     }
+    if ($env:UE_ROOT -and (Test-Path -LiteralPath $env:UE_ROOT -PathType Container)) {
+        return $env:UE_ROOT
+    }
+    foreach ($regPath in @(
+        'HKLM:\SOFTWARE\EpicGames\Unreal Engine\5.8',
+        'HKLM:\SOFTWARE\EpicGames\Unreal Engine\5.7',
+        'HKCU:\SOFTWARE\EpicGames\Unreal Engine\5.8'
+    )) {
+        try {
+            $dir = (Get-ItemProperty -Path $regPath -Name InstalledDirectory -ErrorAction Stop).InstalledDirectory
+            if ($dir -and (Test-Path -LiteralPath (Join-Path $dir 'Engine/Binaries/Win64/UnrealEditor.exe') -PathType Leaf)) {
+                return $dir
+            }
+        } catch {}
+    }
+    foreach ($cand in @(
+        'C:\Program Files\Epic Games\UE_5.8',
+        'D:\Program Files\Epic Games\UE_5.8',
+        'D:\Epic Games\UE_5.8',
+        'E:\Epic Games\UE_5.8',
+        'E:\simulator-tools\UE_5.8'
+    )) {
+        if (Test-Path -LiteralPath (Join-Path $cand 'Engine/Binaries/Win64/UnrealEditor.exe') -PathType Leaf) {
+            return $cand
+        }
+    }
+    throw 'Unreal Engine 5.8 not found. Set $env:UE_ROOT or pass -EngineRoot "<path-to-UE_5.8>".'
+}
+
+function Get-UnrealTools {
+    param([string]$EngineRoot = '')
+    $EngineRoot = Resolve-UnrealEngineRoot -EngineRoot $EngineRoot
     $engine = (Resolve-Path -LiteralPath $EngineRoot -ErrorAction Stop).Path
     $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../unreal/RMSim/RMSim.uproject'))
     $files = @{

@@ -72,12 +72,10 @@ public:
         {
             return false;
         }
-        if (Gate == ERMUCDartState::Open && DetectorTarget == ERMUCDartTarget::Outpost
-            && NewTarget != ERMUCDartTarget::Outpost && bCanSwitchFromOutpost)
+        if (Gate == ERMUCDartState::Open && bCanSwitchFromOutpost && NewTarget != ERMUCDartTarget::Outpost)
         {
             SelectedTarget = NewTarget;
             DetectorTarget = NewTarget;
-            bCanSwitchFromOutpost = false;
             return true;
         }
         if (Gate != ERMUCDartState::Closed && Gate != ERMUCDartState::Cooldown)
@@ -141,13 +139,14 @@ public:
             return false;
         }
         Target = DetectorTarget;
+        if (DetectorTarget != ERMUCDartTarget::Outpost) bCanSwitchFromOutpost = false;
         if (FlightId) *FlightId = UsedDarts;
         VirtualFlights[UsedDarts++] = {DetectorTarget, true};
         VirtualDetectorReadyAt = Now + VirtualDetectorSettleSeconds(Target);
         return true;
     }
 
-    FRMUCDartHitResult ResolveVirtualFlight(int FlightId, bool bDetectorTriggered)
+    FRMUCDartHitResult ResolveVirtualFlight(int FlightId, bool bDetectorTriggered, bool bPhysicalArrival = false)
     {
         if (FlightId < 0 || FlightId >= MatchDartBudget || !VirtualFlights[FlightId].Pending)
         {
@@ -155,29 +154,29 @@ public:
         }
         FVirtualFlight& Flight = VirtualFlights[FlightId];
         Flight.Pending = false;
-        if (!bDetectorTriggered || Now + 1.e-9 < VirtualDetectorReadyAt || !CanConfirmHit(Flight.Target))
+        if (!bDetectorTriggered || (!bPhysicalArrival && Now + 1.e-9 < VirtualDetectorReadyAt) || !CanConfirmHit(Flight.Target))
         {
             return {};
         }
         return ApplyConfirmedHit(Flight.Target);
     }
 
-    FRMUCDartHitResult ResolveVirtualFlight(ERMUCDartTarget Target, bool bDetectorTriggered)
+    FRMUCDartHitResult ResolveVirtualFlight(ERMUCDartTarget Target, bool bDetectorTriggered, bool bPhysicalArrival = false)
     {
         for (int Index = 0; Index < MatchDartBudget; ++Index)
         {
             if (VirtualFlights[Index].Pending && VirtualFlights[Index].Target == Target)
-                return ResolveVirtualFlight(Index, bDetectorTriggered);
+                return ResolveVirtualFlight(Index, bDetectorTriggered, bPhysicalArrival);
         }
         return {};
     }
 
-    FRMUCDartHitResult SubmitConfirmedHit(ERMUCDartTarget HitTarget)
+    FRMUCDartHitResult SubmitConfirmedHit(ERMUCDartTarget HitTarget, bool bPhysicalArrival = false)
     {
         for (int Index = 0; Index < MatchDartBudget; ++Index)
         {
             if (VirtualFlights[Index].Pending && VirtualFlights[Index].Target == HitTarget)
-                return ResolveVirtualFlight(Index, true);
+                return ResolveVirtualFlight(Index, true, bPhysicalArrival);
         }
         // Also accept an already confirmed external detector event without a local launch record.
         if (!CanConfirmHit(HitTarget) || DartsRemaining() == 0) return {};
@@ -189,6 +188,25 @@ public:
     ERMUCDartTarget Target() const { return SelectedTarget; }
     ERMUCDartTarget CurrentDetectorTarget() const { return DetectorTarget; }
     int DartsRemaining() const { return MatchDartBudget - UsedDarts; }
+
+    // Test-mode helpers for standalone -DartOnlyTest (never used in official match mode).
+    void RefillForTest() { UsedDarts = 0; ClearVirtualFlights(); }
+    bool ForceSelectTargetForTest(ERMUCDartTarget NewTarget)
+    {
+        if (!IsValidTarget(NewTarget)) return false;
+        SelectedTarget = NewTarget;
+        DetectorTarget = NewTarget;
+        return true;
+    }
+    void ForceOpenForTest()
+    {
+        bOnline = true;
+        CurrentPhase = ERMUCDartPhase::Running;
+        DetectorTarget = SelectedTarget;
+        ClearVirtualFlights();
+        Gate = ERMUCDartState::Opening;
+        TransitionAt = Now + 1.2; // Fast 1.2s gate open in dart-only test mode
+    }
 
     int AvailableChances() const
     {

@@ -4,7 +4,7 @@
 void ARMUCGameReferee::RequestOwnAmmoPurchase()
 {
     FMatchRobotSlot* Slot = OwnSlot();
-    if (!Slot || Slot->bAiControlled || GameProgress != ERMUCGameProgress::Running || Slot->State.Hp <= 0) return;
+    if (!Slot || !IsLocalHumanVehicleSeat() || GameProgress != ERMUCGameProgress::Running || Slot->State.Hp <= 0) return;
 
     Slot->State.AmmoPurchaseRequest = EAmmoPurchaseRequest::Manual;
 }
@@ -17,6 +17,65 @@ void ARMUCGameReferee::RequestSentryAmmoPurchase(const AVehicleRig* Vehicle, boo
         auto& Request = Slot->State.AmmoPurchaseRequest;
         if (!Request) Request = bRemote ? EAmmoPurchaseRequest::Remote : EAmmoPurchaseRequest::Local;
     }
+}
+
+void ARMUCGameReferee::RequestOwnRemoteHeal()
+{
+    FMatchRobotSlot* Slot = OwnSlot();
+    if (!Slot || !IsLocalHumanVehicleSeat() || GameProgress != ERMUCGameProgress::Running || Slot->State.Hp <= 0) return;
+    Slot->State.bRemoteHealRequested = true;
+}
+
+bool ARMUCGameReferee::RequestRemoteHealFor(const AVehicleRig* Vehicle)
+{
+    FMatchRobotSlot* Slot = FindSlot(Vehicle);
+    if (!Slot || GameProgress != ERMUCGameProgress::Running || Slot->State.Hp <= 0) return false;
+    Slot->State.bRemoteHealRequested = true;
+    return true;
+}
+
+bool ARMUCGameReferee::RequestTechCoreAssembly(bool bRed, int32 Level)
+{
+    if (GameProgress != ERMUCGameProgress::Running) return false;
+    const int32 TeamIdx = bRed ? 0 : 1;
+    const int32 PrevCap = TechCoreRules.TeamLevelCap(TeamIdx);
+    const auto Result = TechCoreRules.CompleteAssembly(TeamIdx, Level, MatchElapsedSeconds);
+    if (Result != FRMUCTechCoreRules::EAssemblyResult::Accepted) return false;
+
+    const int32 NewCap = TechCoreRules.TeamLevelCap(TeamIdx);
+    const int32 HeavyMax = TechCoreRules.HeavyMaxHp(TeamIdx);
+    if (bRed) Red1Hp = FMath::Min(HeavyMax, Red1Hp + FMath::Max(0, HeavyMax - Red1Hp));
+    else Blue1Hp = FMath::Min(HeavyMax, Blue1Hp + FMath::Max(0, HeavyMax - Blue1Hp));
+
+    for (FMatchRobotSlot& Slot : MatchRobots)
+    {
+        if ((Slot.Team == FieldTeam::Red) == bRed) Slot.TeamLevelCap = NewCap;
+    }
+    const auto& State = TechCoreRules.Get(TeamIdx);
+    FString Desc = FString::Printf(TEXT("科技核心 %d 级装配完成 (+%dG/10s)"), Level, State.CoinsPer10s);
+    if (NewCap > PrevCap) Desc += FString::Printf(TEXT(" · 等级上限 Lv.%d"), NewCap);
+    if (Level == 3) Desc += TEXT(" · 全队永久25%防御 + 解锁42mm");
+    if (Level == 4) Desc += TEXT(" · 全队永久50%防御");
+    PushCombatBroadcast(bRed ? 1 : -1, bRed ? TEXT("红方1号重装") : TEXT("蓝方1号重装"), Desc, 0, TEXT(""), 3.5);
+    SyncSharedTeamState();
+    return true;
+}
+
+bool ARMUCGameReferee::RequestAmmo42mmPurchase(bool bRed, bool bRemote)
+{
+    if (GameProgress != ERMUCGameProgress::Running) return false;
+    const int32 TeamIdx = bRed ? 0 : 1;
+    const int32 HeavyHp = bRed ? Red1Hp : Blue1Hp;
+    const bool bAlive = HeavyHp > 0;
+    FRMUCFieldPointEffects LocalEffect;
+    LocalEffect.bSupply = !bRemote;
+    const auto Res = HeavySupplyRules[TeamIdx].PurchaseAmmo42mm(
+        LocalEffect, bAlive, TeamGold[TeamIdx], TeamPurchasedAmmo42mm[TeamIdx], TeamAllowance42mm[TeamIdx],
+        bRemote ? FRMUCSupplyRules::EPurchaseMode::Remote : FRMUCSupplyRules::EPurchaseMode::Local,
+        MatchElapsedSeconds);
+    if (Res != FRMUCSupplyRules::EPurchase::Accepted) return false;
+    SyncSharedTeamState();
+    return true;
 }
 
 void ARMUCGameReferee::StepFieldObserver(double DeltaSeconds)
@@ -37,6 +96,7 @@ void ARMUCGameReferee::StepFieldObserver(double DeltaSeconds)
             Slot.SupplyVisualTagExpiry = 0.0;
             Slot.PointEffects = {};
             Slot.State.AmmoPurchaseRequest.reset();
+            Slot.State.bRemoteHealRequested = false;
         }
         return;
     }
@@ -57,6 +117,7 @@ void ARMUCGameReferee::StepFieldObserver(double DeltaSeconds)
             MergeContact(Dst[Site].Outpost, Src[Site].Outpost);
             MergeContact(Dst[Site].CentralHighland, Src[Site].CentralHighland);
             MergeContact(Dst[Site].Vantage, Src[Site].Vantage);
+            MergeContact(Dst[Site].Assembly, Src[Site].Assembly);
         }
     };
 
@@ -136,37 +197,87 @@ void ARMUCGameReferee::StepFieldObserver(double DeltaSeconds)
     for (int32 I = 0; I < MatchRobots.Num(); ++I)
     {
         FMatchRobotSlot& Slot = MatchRobots[I];
+        const unsigned TeamIdx = FRMUCFieldRules::Index(Slot.Team);
+        Slot.TeamLevelCap = TechCoreRules.TeamLevelCap(TeamIdx);
         ApplyDartSuppression(SlotHeld[I]);
         Slot.PointEffects = FRMUCFieldPointEffects::Evaluate(
             FieldRules, Slot.Team, MatchElapsedSeconds, SlotHeld[I], FieldPointLatches);
-        if (Slot.HighlandTraversal.HasEffect(MatchElapsedSeconds))
-            Slot.PointEffects.DefencePercent = FMath::Max(Slot.PointEffects.DefencePercent, FRMUCHighlandTraversal::DefencePercent);
+        const int32 TraversalDef = Slot.HighlandTraversal.EffectiveDefencePercent(MatchElapsedSeconds);
+        if (TraversalDef > 0)
+            Slot.PointEffects.DefencePercent = FMath::Max(Slot.PointEffects.DefencePercent, TraversalDef);
         ClearWeakAtGainCard(Slot);
 
         auto& Record = Slot.State;
+        const bool bLocalHumanSlot = (I == 0) && IsLocalHumanVehicleSeat();
+        const double RoutineBannerSec = bLocalHumanSlot ? 2.5 : 0.0;
+
+        // RMUC 2027 Table 5-14: First-time traversal XP (+300 XP each for Road, Highland, Tunnel, Vantage)
+        const int32 FirstTraversalXp = Slot.HighlandTraversal.ConsumePendingFirstTimeXp();
+        if (FirstTraversalXp > 0 && Slot.IsInfantry() && Record.Hp > 0)
+        {
+            AwardInfantryExperience(Slot, FirstTraversalXp * 10, true);
+            PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
+                FString::Printf(TEXT("首次地形跨越 +%d EXP"), FirstTraversalXp), 0, TEXT(""), RoutineBannerSec);
+        }
+        if (Slot.PointEffects.bVantage && !Record.IsWeak() && !Record.bClaimedFirstVantageXp && Slot.IsInfantry() && Record.Hp > 0)
+        {
+            Record.bClaimedFirstVantageXp = true;
+            AwardInfantryExperience(Slot, FRMUCHighlandTraversal::FirstTimeXp * 10, true);
+            PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
+                TEXT("首次占领制高点 +300 EXP"), 0, TEXT(""), RoutineBannerSec);
+        }
+
         const auto Points = Record.IsWeak() ? FRMUCFieldPointEffects{} : Slot.PointEffects;
-        const unsigned TeamIdx = FRMUCFieldRules::Index(Slot.Team);
         const int32 Before = Record.ProjectileAllowance17mm;
         Record.OwnLogistics.Step(RunningSeconds, MatchElapsedSeconds, FieldRules.Get(Slot.Team).BaseHp,
             Points, Slot.MaxHp(), Record.Hp, Record.ProjectileAllowance17mm, Slot.IsSentry());
         if (Record.ProjectileAllowance17mm > Before)
         {
             PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
-                FString::Printf(TEXT("SUPPLY +%d AMMO"), Record.ProjectileAllowance17mm - Before), 0, TEXT(""), 2.5);
+                FString::Printf(TEXT("SUPPLY +%d AMMO"), Record.ProjectileAllowance17mm - Before), 0, TEXT(""), RoutineBannerSec);
         }
         const int32 Delivered = Record.OwnLogistics.DeliverRemoteAmmo(MatchElapsedSeconds, Record.ProjectileAllowance17mm);
         if (Delivered > 0)
         {
             PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
-                FString::Printf(TEXT("REMOTE PURCHASE +%d AMMO"), Delivered), 0, TEXT(""), 2.5);
+                FString::Printf(TEXT("REMOTE PURCHASE +%d AMMO"), Delivered), 0, TEXT(""), RoutineBannerSec);
         }
+
+        // RMUC 2027 §5.3.1: Remote Heal 6s delivery (cancelled with NO refund if robot dies during window)
+        const int32 RemoteHealed = Record.OwnLogistics.DeliverRemoteHeal(MatchElapsedSeconds, Record.Hp > 0, Slot.MaxHp(), Record.Hp);
+        if (RemoteHealed > 0)
+        {
+            PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
+                FString::Printf(TEXT("远程回血生效 +%d HP"), RemoteHealed), 0, TEXT(""), RoutineBannerSec);
+        }
+        if (Record.bRemoteHealRequested)
+        {
+            Record.bRemoteHealRequested = false;
+            const int32 HealCost = FRMUCSupplyRules::RemoteHealCost(MatchElapsedSeconds);
+            using EPurchase = FRMUCSupplyRules::EPurchase;
+            switch (Record.OwnLogistics.PurchaseRemoteHeal(Record.Hp > 0, TeamGold[TeamIdx], MatchElapsedSeconds))
+            {
+            case EPurchase::Accepted:
+                PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(),
+                    FString::Printf(TEXT("远程回血已下单 -%dG / 6s后+60%%"), HealCost), 0, TEXT(""), RoutineBannerSec);
+                break;
+            case EPurchase::Unavailable:
+                if (bLocalHumanSlot) PushBannerEvent(TEXT("远程回血需存活且脱战 6 秒"), 2.5);
+                break;
+            case EPurchase::InsufficientGold:
+                if (bLocalHumanSlot) PushBannerEvent(FString::Printf(TEXT("远程回血需要 %d 金币"), HealCost), 2.5);
+                break;
+            default:
+                break;
+            }
+        }
+
         if (!Record.AmmoPurchaseRequest) continue;
         const EAmmoPurchaseRequest Request = *Record.AmmoPurchaseRequest;
         Record.AmmoPurchaseRequest.reset();
         using Mode = FRMUCSupplyRules::EPurchaseMode;
         const bool bRemote = Request == EAmmoPurchaseRequest::Remote ||
             (Request == EAmmoPurchaseRequest::Manual && !Slot.PointEffects.CanPurchaseAmmo());
-        const bool bLocalSeat = (I == 0);
         using EPurchase = FRMUCSupplyRules::EPurchase;
         switch (Record.OwnLogistics.PurchaseAmmo(Points, Record.Hp > 0, TeamGold[TeamIdx],
             TeamPurchasedAmmo17mm[TeamIdx], Record.ProjectileAllowance17mm,
@@ -174,19 +285,25 @@ void ARMUCGameReferee::StepFieldObserver(double DeltaSeconds)
         {
         case EPurchase::Accepted:
             PushCombatBroadcast(BroadcastTeam(Slot.Team), Slot.DisplayName(), bRemote
-                ? TEXT("REMOTE AMMO ORDER -150 GOLD / 6s") : TEXT("AMMO PURCHASE +10 / -10 GOLD"), 0, TEXT(""), 2.5);
+                ? TEXT("REMOTE AMMO ORDER -150 GOLD / 6s") : TEXT("AMMO PURCHASE +10 / -10 GOLD"), 0, TEXT(""), RoutineBannerSec);
             break;
         case EPurchase::Unavailable:
-            if (bLocalSeat) PushBannerEvent(bRemote ? TEXT("REMOTE AMMO REQUIRES 6s OUT OF COMBAT")
+            if (bLocalHumanSlot) PushBannerEvent(bRemote ? TEXT("REMOTE AMMO REQUIRES 6s OUT OF COMBAT")
                 : TEXT("AMMO PURCHASE REQUIRES AN ACTIVE EXCHANGE POINT"), 2.5);
             break;
         case EPurchase::LimitReached:
-            if (bLocalSeat) PushBannerEvent(TEXT("TEAM AMMO PURCHASE LIMIT REACHED"), 2.5);
+            if (bLocalHumanSlot) PushBannerEvent(TEXT("TEAM AMMO PURCHASE LIMIT REACHED"), 2.5);
             break;
         case EPurchase::InsufficientGold:
-            if (bLocalSeat) PushBannerEvent(bRemote ? TEXT("REMOTE AMMO REQUIRES 150 GOLD") : TEXT("AMMO PURCHASE REQUIRES 10 GOLD"), 2.5);
+            if (bLocalHumanSlot) PushBannerEvent(bRemote ? TEXT("REMOTE AMMO REQUIRES 150 GOLD") : TEXT("AMMO PURCHASE REQUIRES 10 GOLD"), 2.5);
             break;
         }
+    }
+    for (int32 T = 0; T < 2; ++T)
+    {
+        HeavySupplyRules[T].DeliverRemoteAmmo42mm(MatchElapsedSeconds, TeamAllowance42mm[T]);
+        const int32 HeavyHp = (T == 0) ? Red1Hp : Blue1Hp;
+        Heavy42mmMasks[T].Step(MatchElapsedSeconds, HeavyHp > 0, true, TeamAllowance42mm[T], 0.0);
     }
     SyncSharedTeamState();
 }

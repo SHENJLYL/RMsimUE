@@ -12,8 +12,11 @@ param(
     [switch]$TrainingMode,
     [string]$MatchRoster = '',
     [switch]$MatchPreparation,
+    [switch]$DartOnlyTest,
+    [ValidateSet('', 'red', 'blue')][string]$CommanderSeat = '',
     [ValidateSet('red', 'blue', 'both')][string]$RosVehicleTeam,
     [switch]$AutoSentry,
+    [string]$RuneVisionNativePrefix = '',
     [string]$NavigationSource = '',
     [switch]$RosBridge,
     [switch]$RosControl,
@@ -44,11 +47,15 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
-if (-not $EngineRoot) {
-    $EngineRoot = if ($env:UE_ROOT) { $env:UE_ROOT } else { 'E:\simulator-tools\UE_5.8' }
-}
 . (Join-Path $PSScriptRoot 'Common.ps1')
 . (Join-Path $PSScriptRoot 'SceneMap.ps1')
+if (-not $EngineRoot) {
+    $packagedCheck = Join-Path $root 'unreal/RMSim/Binaries/Win64/RMSim.exe'
+    $uprojCheck = Join-Path $root 'unreal/RMSim/RMSim.uproject'
+    if (-not ((Test-Path -LiteralPath $packagedCheck -PathType Leaf) -and -not (Test-Path -LiteralPath $uprojCheck -PathType Leaf))) {
+        $EngineRoot = Resolve-UnrealEngineRoot
+    }
+}
 
 function Resolve-RepoPath([string]$RawPath) {
     if ([IO.Path]::IsPathRooted($RawPath)) { return [IO.Path]::GetFullPath($RawPath) }
@@ -74,6 +81,7 @@ if ($AutoSentry -and (-not $RosVehicleTeam -or $NoBridgeNode)) {
 }
 $rosSpawn = ''
 $rosSeats = @()
+$manualAimSeat = $null
 if ($MatchRoster) {
     $MatchRoster = Resolve-RepoPath $MatchRoster
     if (-not (Test-Path -LiteralPath $MatchRoster -PathType Leaf)) { throw "Missing match roster: $MatchRoster" }
@@ -94,6 +102,7 @@ if ($MatchRoster) {
                 Spawn = [string]$spawns[0].id
                 Port = ($RosPort + $i)
                 Domain = ($Domain + $i)
+                ManualAim = $false
             }
         }
         $rosSpawn = $rosSeats[0].Spawn
@@ -107,6 +116,29 @@ if ($MatchRoster) {
         }
     } elseif ($RosBridge -or $RosControl -or $RosAimControl -or $RosImu -or $RosLidar) {
         throw 'Match ROS flags require RosVehicleTeam.'
+    }
+    if (-not $CommanderSeat) {
+        $roster = Get-Content -Raw -LiteralPath $MatchRoster -Encoding UTF8 | ConvertFrom-Json
+        $primaryTeam = [string]$roster.primary_team
+        $primaryIndex = if ($roster.PSObject.Properties['primary_index']) { [int]$roster.primary_index } else { 0 }
+        $primarySeats = @($roster.$primaryTeam)
+        if ($primaryIndex -ge 0 -and $primaryIndex -lt $primarySeats.Count -and
+            $primarySeats[$primaryIndex].control -ceq 'manual') {
+            $manualPort = $RosPort + $rosSeats.Count
+            if ($manualPort -gt 65535) { $manualPort = $RosPort - 1 }
+            $manualDomain = $Domain + $rosSeats.Count
+            if ($manualDomain -gt 232) { $manualDomain = $Domain - 1 }
+            if ($manualPort -lt 1024 -or $manualPort -gt 65535 -or $manualDomain -lt 0 -or $manualDomain -gt 232) {
+                throw 'Manual match camera requires a valid local ROS port and domain.'
+            }
+            $manualAimSeat = [pscustomobject]@{
+                Team = "manual-$primaryTeam"
+                Spawn = $SpawnId
+                Port = $manualPort
+                Domain = $manualDomain
+                ManualAim = $true
+            }
+        }
     }
 }
 
@@ -158,8 +190,8 @@ if (-not $isMeshRig -and (Split-Path -Leaf $vehicleInputFile) -eq 'vehicle.json'
 
 $vehicleJson = Get-Content -LiteralPath $vehicleInputFile -Raw -Encoding UTF8 | ConvertFrom-Json
 $vehicleId = [string]$vehicleJson.id
-if ($MatchRoster -and ($vehicleId -cne 'aim_sentry' -or -not $isMeshRig -or $PhysicsBackend -ne 'mujoco')) {
-    throw 'Match mode requires the AIM S7 MuJoCo vehicle package.'
+if ($MatchRoster -and (-not $isMeshRig -or $PhysicsBackend -ne 'mujoco')) {
+    throw 'Match mode requires a MuJoCo-backed mesh-rig vehicle package (ue_mesh_rig.json).'
 }
 if (-not $RobotId) { $RobotId = $vehicleId }
 if ($RobotId -cnotmatch '^[A-Za-z][A-Za-z0-9_]{0,63}$') { throw "Invalid robot id: $RobotId" }
@@ -227,6 +259,8 @@ if ($isMeshRig) {
 }
 $ueArgs += "-MapFile=$($mapLaunch.MapFile)"
 $ueArgs += "-SpawnId=$SpawnId"
+if ($DartOnlyTest) { $ueArgs += '-DartOnlyTest' }
+if ($CommanderSeat) { $ueArgs += "-CommanderSeat=$CommanderSeat" }
 $ueArgs += '-ContactPhysics'
 $ueArgs += "-PhysicsBackend=$PhysicsBackend"
 if ($mujocoModel) {
@@ -274,13 +308,46 @@ if ($AutoSentry) {
     if (-not (Test-Path -LiteralPath $navigationFollowProfile -PathType Leaf)) {
         throw "Missing match navigation follow profile: $navigationFollowProfile"
     }
+    $ueArgs += '-RmsimMatchAutonomy'
+}
+if ($AutoSentry -or $RuneVisionNativePrefix) {
     $horizontalFov = [double]$vehicleJson.camera.parameters.horizontal_fov_rad * 180.0 / [Math]::PI
     if ([double]::IsNaN($horizontalFov) -or $horizontalFov -lt 5 -or $horizontalFov -gt 150) {
         throw 'Invalid match camera horizontal field of view.'
     }
-    $ueArgs += @('-RmsimMatchAutonomy', ('-RosCameraHFov=' + $horizontalFov.ToString([Globalization.CultureInfo]::InvariantCulture)))
+    $ueArgs += ('-RosCameraHFov=' + $horizontalFov.ToString([Globalization.CultureInfo]::InvariantCulture))
 }
 if ($RosVehicleTeam) { $ueArgs += "-RosVehicleTeam=$RosVehicleTeam" }
+if ($manualAimSeat) {
+    $ueArgs += "-ManualAimPort=$($manualAimSeat.Port)"
+    if (-not ($RosBridge -or $RosControl)) { $ueArgs += "-RosRobotId=$RobotId" }
+}
+if ($RuneVisionNativePrefix) {
+    if (-not $RosVehicleTeam -or -not $RosAimControl) {
+        throw 'RuneVisionNativePrefix requires a rendered RMUC match ROS seat.'
+    }
+    $runeProfile = Get-Content -Raw -LiteralPath (Join-Path (Split-Path -Parent $vehicleInputFile) 'rune-vision.json') | ConvertFrom-Json
+    $runeRoot = Join-Path $root 'third_party/hwauto_buff2026'
+    $runeDll = Join-Path $root 'artifacts/build/rmuc-rune-vision/rmsim_rune_vision.dll'
+    $runeModel = Join-Path $runeRoot $runeProfile.model
+    $runeTracker = Join-Path $runeRoot $runeProfile.tracker
+    if ($runeProfile.PSObject.Properties['tracker_override'] -and $runeProfile.tracker_override) {
+        $overrideTracker = Join-Path (Split-Path -Parent $vehicleInputFile) $runeProfile.tracker_override
+        if (Test-Path -LiteralPath $overrideTracker -PathType Leaf) { $runeTracker = $overrideTracker }
+    }
+    $runeSdkBin = Join-Path (Resolve-RepoPath $RuneVisionNativePrefix) 'bin'
+    foreach ($file in @($runeDll, $runeModel, $runeTracker)) {
+        if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing rune vision file $file. Run Prepare.ps1." }
+    }
+    if (-not (Test-Path -LiteralPath $runeSdkBin -PathType Container)) { throw "Missing rune vision SDK runtime $runeSdkBin." }
+    if ((Get-FileHash -LiteralPath $runeModel).Hash.ToLowerInvariant() -cne $runeProfile.model_sha256) {
+        throw 'Unexpected rune model SHA-256.'
+    }
+    $ueArgs += @(('-RuneVisionLibrary=' + (Quote-UnrealArgument $runeDll)),
+        ('-RuneVisionModel=' + (Quote-UnrealArgument $runeModel)),
+        ('-RuneVisionTracker=' + (Quote-UnrealArgument $runeTracker)),
+        ('-RuneVisionRuntime=' + (Quote-UnrealArgument $runeSdkBin)))
+}
 
 $enableRos = $RosBridge -or $RosControl
 if ($enableRos) {
@@ -362,6 +429,7 @@ function Test-LaunchLog([string]$Path, [string]$Pattern) {
 
 $bridgeProcs = @()
 $sentryProcs = @()
+$manualVisionProc = $null
 $ueLogDir = Join-Path $root ('artifacts/unreal/pure-simulator/' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $ueLogDir -Force | Out-Null
 $ueLogPath = Join-Path $ueLogDir 'ue.log'
@@ -372,11 +440,13 @@ try {
     Write-Output "Started UE5 Simulator (PID $($ueProc.Id))"
     Write-Output "UE logs: $ueLogPath"
 
-    $activeSeats = if ($rosSeats.Count -gt 0) { $rosSeats } else {
-        @([pscustomobject]@{ Team = 'default'; Spawn = $SpawnId; Port = $RosPort; Domain = $Domain })
+    $activeSeats = @($rosSeats)
+    if ($manualAimSeat) { $activeSeats += $manualAimSeat }
+    if ($activeSeats.Count -eq 0 -and $enableRos) {
+        $activeSeats = @([pscustomobject]@{ Team = 'default'; Spawn = $SpawnId; Port = $RosPort; Domain = $Domain; ManualAim = $false })
     }
     $ueRosReady = $false
-    if ($enableRos -and -not $NoBridgeNode) {
+    if ($activeSeats.Count -gt 0 -and -not $NoBridgeNode) {
         $ueRosReady = -not $MatchRoster
         if ($MatchRoster) {
             $portList = ($activeSeats | ForEach-Object { $_.Port }) -join ', '
@@ -412,9 +482,13 @@ try {
             $bridgeErr = Join-Path $bridgeLogDir 'stderr.log'
             $bridgeArgs = @('-NoProfile','-File',(Quote-UnrealArgument (Join-Path $root 'tools/environment/Start-RosBridge.ps1')),
                 '-RobotId',$RobotId,'-Domain',$seat.Domain,'-Port',$seat.Port)
-            if ($ueArgs -contains '-RosLidar') { $bridgeArgs += '-Lidar' }
-            if ($RosAimControl) { $bridgeArgs += '-AimControl' }
-            if ($navigationFollowProfile) { $bridgeArgs += @('-NavigationFollowProfile',(Quote-UnrealArgument $navigationFollowProfile)) }
+            if ($seat.ManualAim) {
+                $bridgeArgs += '-AimControl'
+            } else {
+                if ($ueArgs -contains '-RosLidar') { $bridgeArgs += '-Lidar' }
+                if ($RosAimControl) { $bridgeArgs += '-AimControl' }
+                if ($navigationFollowProfile) { $bridgeArgs += @('-NavigationFollowProfile',(Quote-UnrealArgument $navigationFollowProfile)) }
+            }
             $bProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $bridgeArgs -WindowStyle Hidden -PassThru `
                 -RedirectStandardOutput $bridgeOut -RedirectStandardError $bridgeErr
             $bridgeProcs += $bProc
@@ -424,11 +498,18 @@ try {
                 BridgeOut = $bridgeOut
                 BridgeErr = $bridgeErr
                 BridgeLogDir = $bridgeLogDir
-                AttachPending = [bool]$AutoSentry
+                AttachPending = [bool]$AutoSentry -and -not $seat.ManualAim
                 SentryProc = $null
             }
             Write-Output "Started standalone rmsim_bridge ROS 2 node (PID $($bProc.Id)) for $($seat.Team) robot_id=$RobotId on port=$($seat.Port) domain=$($seat.Domain)"
             Write-Output "Bridge logs: $bridgeLogDir"
+            if ($seat.ManualAim) {
+                $visionArgs = @('-NoProfile', '-File', (Quote-UnrealArgument (Join-Path $root 'tools/environment/Start-VisionAutoAim.ps1')),
+                    '-ManualMatch', '-RobotId', $RobotId, '-Domain', $seat.Domain)
+                $manualVisionProc = Start-Process -FilePath 'powershell.exe' -ArgumentList $visionArgs -WindowStyle Hidden -PassThru `
+                    -RedirectStandardOutput (Join-Path $bridgeLogDir 'vision.stdout.log') `
+                    -RedirectStandardError (Join-Path $bridgeLogDir 'vision.stderr.log')
+            }
         }
 
         $deadline = [DateTime]::UtcNow.AddSeconds(90)
@@ -483,6 +564,9 @@ try {
     }
     exit $ueProc.ExitCode
 } finally {
+    if ($manualVisionProc -and -not $manualVisionProc.HasExited) {
+        & taskkill.exe /PID $manualVisionProc.Id /T /F | Out-Null
+    }
     foreach ($sProc in $sentryProcs) {
         if ($sProc -and -not $sProc.HasExited) {
             Write-Output "Stopping sentry_ws (PID $($sProc.Id))..."

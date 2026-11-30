@@ -17,6 +17,9 @@ public:
     bool Initialize(AVehicleRig* Vehicle,USceneCaptureComponent2D* Muzzle,ATrainingRange* Range,bool Enabled,FString& Error);
     void SetReferee(ARMUCGameReferee* InReferee) { Referee=InReferee; }
     bool Accept(const TSharedPtr<FJsonObject>& Packet,int64 Sequence,double SimTime);
+    void SetVirtualRuneDirection(const FVector& Direction, const FVector& NextDirection = FVector::ZeroVector, double LookaheadSeconds = 0.);
+    const FString& ControlStatus() const { return Status; }
+    bool IsPitchLimited() const { return bLimited; }
     void Reject(const FString& Reason);
     void Stop(const FString& Reason);
     void Reset(bool ResetPose);
@@ -36,6 +39,9 @@ private:
     UPROPERTY() ARMUCGameReferee* Referee=nullptr;
     bool bEnabled=false,bLive=false,bFire=false,bPermit=false,bOperatorBrake=false,bLimited=false;
     bool bBodyFrame=false;
+    bool bVirtualRuneTrajectory=false;
+    FVector VirtualRuneNextWorldDir=FVector::ZeroVector;
+    double VirtualRuneLookaheadS=0.;
     FAxis Yaw,Pitch;
     FString YawName,PitchName,Status=TEXT("waiting"),LastRejection;
     double PitchMin=0,PitchMax=0,YawRateLimit=0,PitchRateLimit=0;

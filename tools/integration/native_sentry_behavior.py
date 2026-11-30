@@ -70,6 +70,7 @@ def prepare_match(installed, runtime, assets, waypoints, robot, team):
         ('enemy_outpost_capture', [[*enemy_outpost_card, yaw]]),
         ('enemy_fortress', [[*zones[f'{enemy}_fortress'][:2], yaw]]),
         ('enemy_base_attack', poses['enemy_base_attack']),
+        ('own_rune', poses['own_rune']),
     ):
         tactics.set(port, format_route(route, f'{team}/{port}'))
     for port, site in (('own_outpost_parked_view', team), ('enemy_outpost_parked_view', enemy)):
@@ -143,6 +144,7 @@ def prepare_behavior(root: Path, session: Path, map_file: Path, spawn_id: str, r
         ('cmd_vel', f'/{robot}/behavior/cmd_vel'),
         ('tactical_target_priority', f'/{robot}/behavior/target_priority'),
         ('tactical_ammo_purchase', f'/{robot}/behavior/ammo_purchase'),
+        ('tactical_rune_request', f'/{robot}/behavior/rune_request'),
         ('tactical_sentry_stance', f'/{robot}/sentry_stance_cmd'),
         ('tactical_state', f'/{robot}/behavior/tactical_state'),
     ):

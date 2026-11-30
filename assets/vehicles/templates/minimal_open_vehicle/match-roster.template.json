@@ -1,0 +1,55 @@
+{
+  "map_id": "rmuc2027",
+  "primary_team": "blue",
+  "primary_index": 1,
+  "red": [
+    {
+      "role": "S7 哨兵",
+      "vehicle_id": "aim_sentry",
+      "control": "sentry_ws",
+      "armor_number": 7,
+      "spawn_id": "red"
+    },
+    {
+      "role": "I3 步兵",
+      "vehicle_id": "custom_infantry_v1",
+      "mesh_rig_file": "assets/vehicles/aim_sentry/ue_mesh_rig.json",
+      "control": "ai",
+      "armor_number": 3,
+      "spawn_id": "red_3"
+    },
+    {
+      "role": "I4 步兵",
+      "vehicle_id": "custom_infantry_v1",
+      "mesh_rig_file": "assets/vehicles/aim_sentry/ue_mesh_rig.json",
+      "control": "ai",
+      "armor_number": 4,
+      "spawn_id": "red_4"
+    }
+  ],
+  "blue": [
+    {
+      "role": "S7 哨兵",
+      "vehicle_id": "aim_sentry",
+      "control": "sentry_ws",
+      "armor_number": 7,
+      "spawn_id": "default"
+    },
+    {
+      "role": "I3 步兵",
+      "vehicle_id": "custom_infantry_v1",
+      "mesh_rig_file": "assets/vehicles/aim_sentry/ue_mesh_rig.json",
+      "control": "manual",
+      "armor_number": 3,
+      "spawn_id": "blue_3"
+    },
+    {
+      "role": "I4 步兵",
+      "vehicle_id": "custom_infantry_v1",
+      "mesh_rig_file": "assets/vehicles/aim_sentry/ue_mesh_rig.json",
+      "control": "ai",
+      "armor_number": 4,
+      "spawn_id": "blue_4"
+    }
+  ]
+}

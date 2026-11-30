@@ -29,6 +29,7 @@
 #include "dji_referee_protocol/msg/sentry_decision_sync.hpp"
 #include "example_interfaces/msg/float32.hpp"
 #include "geometry_msgs/msg/twist.hpp"
+#include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nlohmann/json.hpp"
 #include "pb_rm_interfaces/msg/gimbal_cmd.hpp"
 #include "std_msgs/msg/int32.hpp"
@@ -72,14 +73,14 @@ enum class Mode : std::size_t
 {
   RefereeUnavailable, Wait, Inactive, NavigationUnavailable, Patrol, OwnOutpostHeal, OwnBaseSupply,
   OwnOutpostAttack, OwnOutpostRebuild, EnemyOutpostAttack, EnemyOutpostCapture, EnemyFortress,
-  EnemyBaseAttack, OwnFortress, ChaseEnemy, LocalAmmoExchange
+  EnemyBaseAttack, OwnFortress, OwnRune, ChaseEnemy, LocalAmmoExchange
 };
 
 constexpr std::array ModeNames{
   "referee_unavailable", "wait", "inactive", "navigation_unavailable", "patrol",
   "own_outpost_heal", "own_base_supply",
   "own_outpost_attack", "own_outpost_rebuild", "enemy_outpost_attack", "enemy_outpost_capture",
-  "enemy_fortress", "enemy_base_attack", "own_fortress", "chase_enemy", "local_ammo_exchange"
+  "enemy_fortress", "enemy_base_attack", "own_fortress", "own_rune", "chase_enemy", "local_ammo_exchange"
 };
 constexpr auto Index(Mode mode) { return static_cast<std::size_t>(mode); }
 constexpr bool HasRoute(Mode mode)
@@ -149,6 +150,14 @@ struct Referee
   bool enemy_outpost_parked = false;
   bool simulator = false;
   bool local_ammo_exchange_active = false;
+  int stage_remain_time = 420;
+  bool own_central_highland_card = false;
+  bool rune_vision_ready = false;
+  std::string rune_phase = "idle";
+  int rune_chances = 0;
+  bool rune_large = false;
+  double rune_effective_buff_s = 0.0;
+  bool rune_teammate_active = false;
 
   static Referee Decode(const Json & data, bool red)
   {
@@ -159,6 +168,7 @@ struct Referee
     const auto & enemy = sites.at(red ? "blue" : "red");
     const auto & rfid = data.at("rfid_status");
     const char * outpost_card = red ? "outpost_card_red_occupied" : "outpost_card_blue_occupied";
+    const char * highland_card = red ? "central_highland_card_red_occupied" : "central_highland_card_blue_occupied";
     const int own_post_hp = own.at("outpost_hp");
     const bool own_outpost_enemy_owned = own.at("outpost_owner_red") != red;
     const bool full_outpost_control = own.at("outpost_control_full");
@@ -214,7 +224,15 @@ struct Referee
       own.value("remote_ammo_purchase_available", false), own.value("remote_ammo_purchase_pending", false),
       own_enemy_temp_ctrl, captured_enemy_temp_ctrl,
       own.value("outpost_rotor_parked", false), enemy.value("outpost_rotor_parked", false), true,
-      own.value("local_ammo_exchange_active", own.at("supply_active").get<bool>())
+      own.value("local_ammo_exchange_active", own.at("supply_active").get<bool>()),
+      game.value("stage_remain_time", 420),
+      own.value(highland_card, false),
+      data.value("rune_vision_ready", false) && sites.value("rune_mesh_bound", false),
+      own.value("rune_phase", std::string("idle")),
+      own.value("rune_chances", 0),
+      own.value("rune_large", false),
+      own.value("rune_effective_buff_seconds", 0.0),
+      own.value("rune_teammate_active", false)
     };
   }
 };
@@ -259,6 +277,7 @@ struct VisionInfo
   double self_x = 0.0;
   double self_y = 0.0;
   MemoryPrediction memory{};
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr navigation_map;
 };
 
 std::optional<bool> CardContact(Mode mode, const Referee & ref)
@@ -270,6 +289,7 @@ std::optional<bool> CardContact(Mode mode, const Referee & ref)
     case Mode::EnemyOutpostCapture: return ref.enemy_outpost_card;
     case Mode::OwnFortress: return ref.own_fortress_active;
     case Mode::EnemyFortress: return ref.enemy_fortress_active;
+    case Mode::OwnRune: return ref.own_central_highland_card;
     default: return std::nullopt;
   }
 }
@@ -311,6 +331,7 @@ struct Inputs
   double self_x = 0.0;
   double self_y = 0.0;
   std::array<EnemyMemorySlot, 6> enemy_memory{};
+  nav_msgs::msg::OccupancyGrid::ConstSharedPtr navigation_map;
 };
 
 class Tactics : public BT::DecoratorNode
@@ -340,6 +361,12 @@ public:
 
     const auto qos = rclcpp::QoS(1).reliable();
     const auto dji_qos = rclcpp::QoS(5).reliable();
+    navigation_map_ = node_->create_subscription<nav_msgs::msg::OccupancyGrid>(
+      "/map", rclcpp::QoS(1).reliable().transient_local(),
+      [inputs = inputs_](nav_msgs::msg::OccupancyGrid::ConstSharedPtr map) {
+        std::lock_guard<std::mutex> lock(inputs->mutex);
+        inputs->navigation_map = std::move(map);
+      });
 
     // 1. Native dji_referee_protocol subscriptions (EXACT same topics in simulator and real robot!)
     dji_color_ = node_->create_subscription<dji_referee_protocol::msg::SelfColor>(
@@ -362,6 +389,7 @@ public:
         inputs->dji_referee_seen = true;
         inputs->dji_referee_received = WallClock::now();
         inputs->dji_referee.progress = static_cast<int>(msg.game_progress);
+        inputs->dji_referee.stage_remain_time = static_cast<int>(msg.stage_remain_time);
       });
     dji_perf_ = node_->create_subscription<dji_referee_protocol::msg::RobotPerformance>(
       "/referee/common/robot_performance", dji_qos,
@@ -608,6 +636,7 @@ public:
     fire_ = node_->create_publisher<std_msgs::msg::Int32>("tactical_fire_permit", qos);
     priority_ = node_->create_publisher<std_msgs::msg::String>("tactical_target_priority", qos);
     ammo_ = node_->create_publisher<std_msgs::msg::UInt32>("tactical_ammo_purchase", qos);
+    rune_req_ = node_->create_publisher<std_msgs::msg::UInt32>("tactical_rune_request", qos);
     stance_ = node_->create_publisher<std_msgs::msg::String>("tactical_sentry_stance", qos);
     state_ = node_->create_publisher<std_msgs::msg::String>("tactical_state", qos);
   }
@@ -637,6 +666,7 @@ public:
     if (clock_reset || (ref && ref->progress != 4)) {
       retry_at_.fill(0.0);
       next_purchase_ = 0.0;
+      next_rune_request_ = 0.0;
       patrol_waypoint_ = 0;
       healing_ = false;
       reloading_ = false;
@@ -656,6 +686,7 @@ public:
       chase_updated_at_ = 0.0;
       chase_entered_at_ = -100.0;
       chase_exited_at_ = -100.0;
+      own_rune_entered_at_ = -100.0;
       scan_phase_ = 0.0;
     }
     const double dt = (last_tick_ > 0.0 && now >= last_tick_) ? std::min(0.25, now - last_tick_) : 0.05;
@@ -705,6 +736,7 @@ public:
         : (ref->buffer_energy_j > 38.0);
     }
 
+    const bool simulated = ref && ref->simulator;
     const Mode next = Select(ref, nav_ready, vision, now);
     const bool parked_view = ref && (
       (next == Mode::OwnOutpostAttack && ref->own_outpost_enemy_owned && ref->own_outpost_hp > 0 &&
@@ -721,6 +753,7 @@ public:
     if (changed_mode || changed_view) {
       if (mode_ && *mode_ == Mode::ChaseEnemy) chase_exited_at_ = now;
       if (next == Mode::ChaseEnemy) chase_entered_at_ = now;
+      if (next == Mode::OwnRune) own_rune_entered_at_ = now;
       resetChild();
       stop_->publish(geometry_msgs::msg::Twist());
       mode_ = next;
@@ -731,21 +764,29 @@ public:
       objective_hp_ = -1;
       progress_at_ = now;
       if (next == Mode::ChaseEnemy) {
-        UpdateChaseRoute(vision, now, true);
+        UpdateChaseRoute(vision, now, true, simulated);
       } else if (next == Mode::Patrol && vision.memory.valid) {
         SelectMemoryPatrolWaypoint(vision.memory);
+      } else if (next == Mode::OwnRune && ref && ref->own_central_highland_card && vision.has_self_xy) {
+        const double rx = is_red_ ? 2.60 : -2.60;
+        const double ry = is_red_ ? -2.55 : 2.55;
+        if (std::hypot(vision.self_x - rx, vision.self_y - ry) <= 0.90) {
+          arrived_ = now;
+          progress_at_ = now;
+        }
       }
       active_route_ = RouteFor(next);
       RCLCPP_INFO(node_->get_logger(), "RMUC_TACTICS mode=%s route=%s",
         ModeNames[Index(next)], active_route_.c_str());
-    } else if (next == Mode::ChaseEnemy && UpdateChaseRoute(vision, now, false)) {
+    } else if (next == Mode::ChaseEnemy && UpdateChaseRoute(vision, now, false, simulated)) {
       resetChild();
+      if (chase_route_.empty()) stop_->publish(geometry_msgs::msg::Twist());
       arrived_.reset();
       active_route_ = chase_route_;
     }
 
     const auto contact = ref ? CardContact(next, *ref) : std::nullopt;
-    if (contact.has_value()) UpdateCardArrival(next, *contact, now);
+    if (contact.has_value() && next != Mode::OwnRune) UpdateCardArrival(next, *contact, now);
 
     const bool can_fire_now = ref && !ref->shooter_locked && !heat_throttled_ &&
       (ref->ammo > 0 || ref->own_fortress_active);
@@ -760,7 +801,8 @@ public:
       resetChild();
       stop_->publish(geometry_msgs::msg::Twist());
       engaging_ = true;
-    } else if (!want_engage && engaging_) {
+      engage_entered_at_ = now;
+    } else if (!want_engage && engaging_ && (now - engage_entered_at_ >= 1.5)) {
       engaging_ = false;
     }
 
@@ -769,6 +811,9 @@ public:
       active_route_ = RouteFor(next);
       if (active_route_.empty()) {
         navigating = false;
+        if (next == Mode::ChaseEnemy && !want_engage) {
+          retry_at_[Index(Mode::ChaseEnemy)] = std::max(retry_at_[Index(Mode::ChaseEnemy)], now + 2.0);
+        }
       } else {
         const auto result = setOutput("route", active_route_);
         if (!result) {
@@ -776,7 +821,14 @@ public:
         }
         const auto status = child_node_->executeTick();
         navigating = status == BT::NodeStatus::RUNNING;
-        if (!navigating) {
+        if (navigating && next == Mode::OwnRune && (now - own_rune_entered_at_ >= 10.0)) {
+          // Guard against staying stuck in OwnRune if another robot blocks the highland card.
+          resetChild();
+          stop_->publish(geometry_msgs::msg::Twist());
+          navigating = false;
+          retry_at_[Index(Mode::OwnRune)] = now + 12.0;
+          RCLCPP_WARN(node_->get_logger(), "RMUC_TACTICS aborting OwnRune: highland approach timed out after 10s");
+        } else if (!navigating) {
           resetChild();
           stop_->publish(geometry_msgs::msg::Twist());
           if (status == BT::NodeStatus::SUCCESS) {
@@ -793,12 +845,14 @@ public:
           } else {
             RCLCPP_WARN(node_->get_logger(), "RMUC_TACTICS navigation failed: %s",
               ModeNames[Index(next)]);
-            if (ref && ref->simulator && IsOutpostAttack(next) && ++outpost_navigation_failures_ < 3) {
+            if (next == Mode::Patrol) {
+              patrol_waypoint_ = (patrol_waypoint_ + 1) % patrol_routes_.size();
+            } else if (ref && ref->simulator && IsOutpostAttack(next) && ++outpost_navigation_failures_ < 3) {
               outpost_vantage_idx_ = (outpost_vantage_idx_ + 1) % 3;
               RCLCPP_INFO(node_->get_logger(), "RMUC_TACTICS trying alternate outpost route=%s",
                 RouteFor(next).c_str());
             } else {
-              retry_at_[Index(next)] = now + (next == Mode::OwnOutpostHeal ? 20.0 : 8.0);
+              retry_at_[Index(next)] = now + (next == Mode::OwnOutpostHeal ? 15.0 : 6.0);
             }
           }
         }
@@ -809,6 +863,10 @@ public:
       PurchaseAmmo(*ref, next, now);
       if (HasRoute(next) && arrived_ && !engaging_) {
         MonitorDestination(*ref, next, contact, now);
+        if (next == Mode::OwnRune && ref->simulator && ref->rune_vision_ready &&
+            ref->own_central_highland_card) {
+          RequestRune(*ref, now);
+        }
       }
     }
 
@@ -839,8 +897,9 @@ private:
       routes_[Index(Mode::EnemyOutpostAttack)] = "-3.0;-0.8;-1.60";
       routes_[Index(Mode::EnemyOutpostCapture)] = "-2.62;-3.21;3.14159265";
       routes_[Index(Mode::EnemyFortress)] = "-6.82;0.0;3.14159265";
-      routes_[Index(Mode::EnemyBaseAttack)] = "-9.0;-0.5;2.95";
+      routes_[Index(Mode::EnemyBaseAttack)] = "-8.2;-0.5;3.02";
       routes_[Index(Mode::OwnFortress)] = "6.82;0.0;3.14159265";
+      routes_[Index(Mode::OwnRune)] = "2.60;-2.55;2.366";
     } else {
       routes_[Index(Mode::Patrol)] = "-2.96;0.0;0.0|-2.95;-1.8;-0.53|-2.95;1.8;0.53";
       routes_[Index(Mode::OwnOutpostHeal)] = "-2.62;-3.21;0.0";
@@ -850,8 +909,9 @@ private:
       routes_[Index(Mode::EnemyOutpostAttack)] = "3.0;0.8;1.54";
       routes_[Index(Mode::EnemyOutpostCapture)] = "2.87;4.64;0.0";
       routes_[Index(Mode::EnemyFortress)] = "6.82;0.0;0.0";
-      routes_[Index(Mode::EnemyBaseAttack)] = "9.0;0.5;-0.19";
+      routes_[Index(Mode::EnemyBaseAttack)] = "8.2;0.5;-0.12";
       routes_[Index(Mode::OwnFortress)] = "-6.82;0.0;0.0";
+      routes_[Index(Mode::OwnRune)] = "-2.60;2.55;-0.776";
     }
     if (allow_xml_override) {
       parked_outpost_views_[0] = getInput<std::string>("own_outpost_parked_view").value();
@@ -902,9 +962,58 @@ private:
     patrol_waypoint_ = best_idx;
   }
 
-  bool UpdateChaseRoute(const VisionInfo & vision, double now, bool force)
+  static bool IsClearChaseGoal(const nav_msgs::msg::OccupancyGrid & map, double gx, double gy)
   {
-    if (!vision.has_enemy_xy) return false;
+    // Keep chase goals clear of walls and thin 5 cm highland cliff edges while spinning.
+    constexpr double radius = 0.48;
+    const auto & info = map.info;
+    const double res = info.resolution;
+    if (!(res > 0.0) || !std::isfinite(gx) || !std::isfinite(gy) ||
+      map.data.size() != static_cast<std::size_t>(info.width) * info.height)
+    {
+      return false;
+    }
+    const auto & pose = info.origin;
+    const auto & q = pose.orientation;
+    const double yaw = std::atan2(2.0 * (q.w*q.z + q.x*q.y), 1.0 - 2.0 * (q.y*q.y + q.z*q.z));
+    const double dx = gx - pose.position.x;
+    const double dy = gy - pose.position.y;
+    const double x = std::cos(yaw)*dx + std::sin(yaw)*dy;
+    const double y = -std::sin(yaw)*dx + std::cos(yaw)*dy;
+    if (!(x >= radius && y >= radius &&
+      x + radius < info.width * res && y + radius < info.height * res))
+    {
+      return false;
+    }
+    const int x0 = static_cast<int>(std::floor((x-radius)/res));
+    const int x1 = static_cast<int>(std::floor((x+radius)/res));
+    const int y0 = static_cast<int>(std::floor((y-radius)/res));
+    const int y1 = static_cast<int>(std::floor((y+radius)/res));
+    for (int row = y0; row <= y1; ++row) {
+      for (int col = x0; col <= x1; ++col) {
+        const auto value = map.data[static_cast<std::size_t>(row) * info.width + col];
+        if (value >= 0 && value < 50) continue;
+        const double cx = res * (col + 0.5);
+        const double cy = res * (row + 0.5);
+        if (std::hypot(std::max(0.0, std::abs(x-cx)-res*0.5),
+          std::max(0.0, std::abs(y-cy)-res*0.5)) <= radius)
+        {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  bool UpdateChaseRoute(const VisionInfo & vision, double now, bool force, bool simulated)
+  {
+    const auto clear_route = [&] {
+      const bool changed = !chase_route_.empty();
+      chase_route_.clear();
+      return changed;
+    };
+    if (!vision.has_enemy_xy) return clear_route();
+    if (simulated && !vision.has_self_xy) return clear_route();
     if (!force && (now - chase_updated_at_ < 3.0)) return false;
 
     const double tx = vision.memory.valid ? vision.memory.pred_x : vision.enemy_x;
@@ -917,14 +1026,47 @@ private:
 
     // Never back up when already within combat range; only advance FORWARD toward enemy
     if (dist <= kChaseHoldDistM) {
-      chase_route_.clear();
-      return false;
+      return clear_route();
     }
     const double advance = std::max(0.5, dist - kChaseStandoffM);
     const double ux = dx / dist;
     const double uy = dy / dist;
-    const double gx = std::clamp(sx + ux * advance, -kChaseClampX, kChaseClampX);
-    const double gy = std::clamp(sy + uy * advance, -kChaseClampY, kChaseClampY);
+    double gx = std::clamp(sx + ux * advance, -kChaseClampX, kChaseClampX);
+    double gy = std::clamp(sy + uy * advance, -kChaseClampY, kChaseClampY);
+    if (simulated) {
+      bool clear = vision.navigation_map && IsClearChaseGoal(*vision.navigation_map, gx, gy);
+      if (!clear && vision.navigation_map) {
+        // Search a small local ring (radial pull-back + lateral offsets) so a chase goal near
+        // a highland edge or pillar shifts to a clear cell instead of stalling in empty-route chase.
+        const double px = -uy;
+        const double py = ux;
+        static constexpr std::array<std::pair<double, double>, 12> kOffsets{{
+          {-0.45, 0.0}, {-0.45, 0.45}, {-0.45, -0.45},
+          {0.0, 0.50}, {0.0, -0.50},
+          {-0.90, 0.0}, {-0.90, 0.65}, {-0.90, -0.65},
+          {0.35, 0.55}, {0.35, -0.55},
+          {-1.35, 0.45}, {-1.35, -0.45}
+        }};
+        for (const auto & [along, side] : kOffsets) {
+          const double cx = std::clamp(gx + ux * along + px * side, -kChaseClampX, kChaseClampX);
+          const double cy = std::clamp(gy + uy * along + py * side, -kChaseClampY, kChaseClampY);
+          if (IsClearChaseGoal(*vision.navigation_map, cx, cy)) {
+            gx = cx;
+            gy = cy;
+            clear = true;
+            break;
+          }
+        }
+      }
+      if (!clear) {
+        chase_updated_at_ = now;
+        retry_at_[Index(Mode::ChaseEnemy)] = std::max(retry_at_[Index(Mode::ChaseEnemy)], now + 2.5);
+        RCLCPP_WARN_THROTTLE(node_->get_logger(), *node_->get_clock(), 2000,
+          "RMUC_TACTICS withheld chase goal (%.2f, %.2f): map unavailable or insufficient clearance",
+          gx, gy);
+        return clear_route();
+      }
+    }
     const double yaw = std::atan2(ty - gy, tx - gx);
 
     if (!force && !chase_route_.empty() &&
@@ -955,12 +1097,12 @@ private:
       static const std::array<std::string, 3> kBluePostVantages = {
         "-3.0;-0.8;-1.59",   // North highland front (clear=0.85m, d=3.09m)
         "-0.8;-3.6;-3.01",   // East flank (clear=1.83m, d=2.28m)
-        "-5.2;-3.8;-0.04",   // West flank (clear=1.01m, d=2.14m)
+        "-4.6;-3.4;-0.22",   // West flank (pulled clear of wall/ramp pinch)
       };
       static const std::array<std::string, 3> kRedPostVantages = {
         "3.0;0.8;1.55",      // South highland front (clear=0.90m, d=3.09m)
         "0.8;3.6;0.13",      // West flank (clear=1.87m, d=2.28m)
-        "5.2;3.8;3.10",      // East flank (clear=1.05m, d=2.14m)
+        "4.6;3.4;2.92",      // East flank (pulled clear of wall/ramp pinch)
       };
       const bool target_red_post = (mode == Mode::OwnOutpostAttack) ? is_red_ : !is_red_;
       const std::size_t idx = outpost_vantage_idx_ % 3;
@@ -1012,7 +1154,8 @@ private:
     // Keep all vision labels. In the simulator, a single image of a field prop
     // should not interrupt a running outpost tactic.
     const bool outpost_tactic = mode_ &&
-      (*mode_ == Mode::OwnOutpostAttack || *mode_ == Mode::EnemyOutpostAttack);
+      (*mode_ == Mode::OwnOutpostAttack || *mode_ == Mode::EnemyOutpostAttack ||
+       *mode_ == Mode::OwnRune);
     const bool can_handoff = !inputs_->sim_referee || !outpost_tactic ||
       inputs_->distinct_vehicle_observations >= 3;
     const bool enemy_recent = can_handoff &&
@@ -1028,6 +1171,7 @@ private:
     info.has_self_xy = inputs_->has_self_xy;
     info.self_x = inputs_->self_x;
     info.self_y = inputs_->self_y;
+    info.navigation_map = inputs_->navigation_map;
 
     // Pick freshest valid enemy unit from multi-unit memory table and extrapolate its trajectory
     double best_age = kMemoryExpireSec;
@@ -1075,6 +1219,13 @@ private:
     if (!nav_ready) return Mode::NavigationUnavailable;
 
     const auto ready = [&](Mode mode) { return now >= retry_at_[Index(mode)]; };
+    const int match_elapsed = std::clamp(420 - ref->stage_remain_time, 0, 420);
+    if (mode_ && *mode_ == Mode::OwnRune && ref->rune_phase == "activated") {
+      retry_at_[Index(Mode::OwnRune)] = now + 20.0;
+    }
+    const bool rune_attempt_active =
+      (ref->rune_phase == "activating" || ref->rune_phase == "failed");
+    const bool rune_eligible = ref->simulator && ref->rune_vision_ready && ready(Mode::OwnRune);
     const bool can_reload_remote = ref->remote_ammo_available || ref->remote_ammo_pending;
     const bool prefer_local = ref->supply_active && ref->local_ammo_available &&
       !ref->remote_ammo_pending;
@@ -1113,6 +1264,13 @@ private:
       return Mode::OwnBaseSupply;
     }
 
+    // 1.5. Active energy rune commitment: finish an in-progress attempt unless critically low HP/ammo,
+    // overheated, or a live manual teammate (#3/#4) requested the rune to shoot it themselves.
+    if (rune_eligible && rune_attempt_active && !ref->rune_teammate_active &&
+        ref->hp > 100 && ref->ammo >= 5 && !ref->shooter_locked) {
+      return Mode::OwnRune;
+    }
+
     // 2. Defend / reclaim own outpost
     if (ref->own_outpost_enemy_owned && ref->own_outpost_hp > 0 &&
         (ref->ammo > 35 || can_reload_remote) && ready(Mode::OwnOutpostAttack)) {
@@ -1127,15 +1285,25 @@ private:
       return Mode::OwnOutpostRebuild;
     }
 
-    // 3. Active enemy pursuit & outpost defense (always prioritize fighting enemies and defending our outposts over sieging enemy outpost!)
+    // 2.5. Big Energy Rune (180s..400s): massive attack/defense/cooling buff (+150-300% ATK, 2-5x cool)
     const bool combat_ready = !healing_ && (ref->ammo > 35 || can_reload_remote);
     const bool under_attack = now < self_under_attack_until_;
+    const bool close_enemy_threat = vision.enemy_visible && vision.distance_m <= 4.5;
+    if (rune_eligible && match_elapsed >= 180 && match_elapsed <= 400 &&
+        ref->rune_chances > 0 && ref->rune_phase == "idle" &&
+        ref->rune_effective_buff_s <= 1.0 && !healing_ &&
+        !ref->shooter_locked && !heat_throttled_ &&
+        ref->hp >= 200 && ref->ammo >= 25 && !under_attack && !close_enemy_threat) {
+      return Mode::OwnRune;
+    }
+
+    // 3. Active enemy pursuit & outpost defense (always prioritize fighting enemies and defending our outposts over sieging enemy outpost!)
     const bool in_chase = mode_ && *mode_ == Mode::ChaseEnemy;
     const bool chase_dwell_hold = in_chase && (now - chase_entered_at_ < 3.5);
-    const bool chase_cooldown_ok = in_chase || under_attack || (now - chase_exited_at_ >= 2.0);
+    const bool chase_cooldown_ok = in_chase || (now - chase_exited_at_ >= 3.5);
     const bool enemy_in_pursuit_range =
       vision.has_enemy_xy && !EnemyInHomeZone(vision) && vision.distance_m <= 11.0;
-    if (combat_ready && enemy_in_pursuit_range && chase_cooldown_ok &&
+    if (combat_ready && ready(Mode::ChaseEnemy) && enemy_in_pursuit_range && chase_cooldown_ok &&
         (vision.enemy_visible || under_attack || chase_dwell_hold) &&
         ready(Mode::ChaseEnemy)) {
       return Mode::ChaseEnemy;
@@ -1153,6 +1321,18 @@ private:
     // If taking fire while attacker is not yet in view, break outpost siege and actively hunt/sweep!
     if (combat_ready && under_attack && ready(Mode::Patrol)) {
       return Mode::Patrol;
+    }
+
+    // 3.5. Small Energy Rune (20s..165s): claim defense + XP buff when uncontested
+    const bool in_own_rune = mode_ && *mode_ == Mode::OwnRune;
+    const bool own_rune_dwell_hold = in_own_rune && (now - own_rune_entered_at_ < 4.0) && !close_enemy_threat;
+    if (rune_eligible && match_elapsed >= 20 && match_elapsed <= 165 &&
+        ref->rune_chances > 0 && ref->rune_phase == "idle" &&
+        ref->rune_effective_buff_s <= 1.0 && combat_ready &&
+        !ref->shooter_locked && !heat_throttled_ &&
+        ref->hp >= 220 && ref->ammo >= 35 && !under_attack &&
+        (!vision.enemy_visible || own_rune_dwell_hold)) {
+      return Mode::OwnRune;
     }
 
     // 4. Offensive progression (uncontested outpost/base siege when no enemy is actively engaged or threatening our outposts)
@@ -1196,6 +1376,20 @@ private:
     next_purchase_ = now + (request.data == 1 ? 0.7 : 2.0);
   }
 
+  void RequestRune(const Referee & ref, double now)
+  {
+    if (!arrived_ || now - *arrived_ < 0.8 || now < next_rune_request_) return;
+    if (ref.rune_phase != "idle" || ref.rune_chances <= 0) return;
+    if (ref.shooter_locked || heat_throttled_) return;
+    std_msgs::msg::UInt32 request;
+    request.data = 1;
+    rune_req_->publish(request);
+    next_rune_request_ = now + 2.5;
+    RCLCPP_INFO(node_->get_logger(),
+      "RMUC_TACTICS requesting energy rune (remain=%ds chances=%d)",
+      ref.stage_remain_time, ref.rune_chances);
+  }
+
   void MonitorDestination(const Referee & ref, Mode mode, std::optional<bool> contact, double now)
   {
     if (now < retry_at_[Index(mode)]) return;
@@ -1233,6 +1427,9 @@ private:
         break;
       case Mode::EnemyFortress:
         if (held >= 14.0) retry(20.0);
+        break;
+      case Mode::OwnRune:
+        if (ref.rune_phase == "activated" || held >= 26.0) retry(20.0);
         break;
       case Mode::OwnOutpostAttack:
       case Mode::EnemyOutpostAttack:
@@ -1282,19 +1479,28 @@ private:
     const bool under_attack = (last_tick_ < self_under_attack_until_);
     const bool defending_outpost = !attacking_hostile_outpost &&
       (mode == Mode::OwnOutpostAttack || mode == Mode::EnemyOutpostAttack);
-    if (under_attack && !vision.enemy_visible) {
-      // Highest priority: snap gimbal toward hit armor direction and sweep wide/fast to acquire attacker!
+    if (mode == Mode::OwnRune) {
+      // Steady pre-aim at the Energy Rune R-hub (0, 0, 2.60 m) so buff.onnx sees all 5 blades immediately
+      const double horiz = std::max(1.5, std::hypot(-sx, -sy));
+      center_yaw = std::atan2(-sy, -sx);
+      center_pitch = std::clamp(std::atan2(2.60 - 0.62, horiz), 0.35, 0.62);
+      amp_yaw = 0.0;
+      amp_pitch = 0.0;
+      freq = 0.0;
+      publish_while_moving = (horiz <= 5.0);
+    } else if (under_attack && !vision.enemy_visible) {
+      // Highest priority: turn gimbal toward hit armor direction and sweep smoothly to acquire attacker
       center_yaw = hurt_search_yaw_;
-      amp_yaw = 2.15;   // +/- 123 deg rapid counter-sweep covering full flank/rear even while spinning
-      freq = 3.8;
+      amp_yaw = 1.85;
+      freq = 2.2;
       center_pitch = 0.0;
       amp_pitch = 0.04;
       publish_while_moving = true;
     } else if (defending_outpost && !vision.enemy_visible) {
-      // Defending our own or captured outpost: sweep horizontally across enemy approach lanes!
+      // Defending our own or captured outpost: sweep horizontally across enemy approach lanes
       center_yaw = is_red_ ? kPi : 0.0;
-      amp_yaw = 2.05;
-      freq = 2.5;
+      amp_yaw = 1.75;
+      freq = 1.6;
       center_pitch = 0.0;
       amp_pitch = 0.04;
       publish_while_moving = true;
@@ -1341,7 +1547,8 @@ private:
 
     scan_phase_ = std::fmod(scan_phase_ + freq * dt, 2.0 * kPi);
     const double yaw_cmd = WrapAngle(center_yaw + amp_yaw * std::sin(scan_phase_));
-    const double pitch_cmd = std::clamp(center_pitch + amp_pitch * std::sin(scan_phase_ * 2.0), -0.25, 0.32);
+    const double max_pitch = (mode == Mode::OwnRune) ? 0.65 : 0.32;
+    const double pitch_cmd = std::clamp(center_pitch + amp_pitch * std::sin(scan_phase_ * 2.0), -0.25, max_pitch);
 
     pb_rm_interfaces::msg::GimbalCmd scan;
     scan.header.stamp = node_->now();
@@ -1357,13 +1564,14 @@ private:
   {
     const bool exchanging = mode == Mode::LocalAmmoExchange;
     const bool active = ref && (HasRoute(mode) || exchanging);
+    const bool shooting_rune = active && mode == Mode::OwnRune && !navigating;
     const bool quiet_supply = active && !navigating &&
       (mode == Mode::OwnBaseSupply || exchanging) && !vision.enemy_visible;
     std_msgs::msg::Int32 aim;
-    aim.data = active;
+    aim.data = active && !shooting_rune;
     std_msgs::msg::Int32 fire;
     // Always allow fighting back while healing/resupplying if an enemy is visible and ammo/heat permit!
-    fire.data = active && !ref->shooter_locked && !heat_throttled_ &&
+    fire.data = active && !shooting_rune && !ref->shooter_locked && !heat_throttled_ &&
       (ref->ammo > 0 || ref->own_fortress_active);
 
     const bool under_attack = (last_tick_ < self_under_attack_until_);
@@ -1390,7 +1598,8 @@ private:
       const bool low_hp_defense = ref->hp <= 180 || healing_;
       const bool defensive_objective =
         mode == Mode::OwnOutpostHeal || mode == Mode::OwnBaseSupply || exchanging || mode == Mode::OwnFortress ||
-        mode == Mode::OwnOutpostRebuild || mode == Mode::EnemyOutpostCapture || mode == Mode::EnemyFortress;
+        mode == Mode::OwnOutpostRebuild || mode == Mode::EnemyOutpostCapture || mode == Mode::EnemyFortress ||
+        shooting_rune;
       const bool offensive_fire =
         vision.enemy_visible || mode == Mode::ChaseEnemy ||
         (!navigating && (mode == Mode::EnemyOutpostAttack || mode == Mode::OwnOutpostAttack || mode == Mode::EnemyBaseAttack)) ||
@@ -1430,6 +1639,10 @@ private:
       !navigating && !under_attack && attack_outpost && !vision.enemy_visible;
     if (!active || quiet_supply || power_throttled_) {
       spin.data = 0.0f;
+    } else if (shooting_rune) {
+      // Low-speed defensive gyro spin while engaging Energy Rune:
+      // keeps armor rotating against snipers while preserving 0.75 deg tracking & RANSAC fit.
+      spin.data = 2.2f;
     } else if (navigating) {
       // In MOVE stance (150W), 4.5 m/s translation + 3.8 rad/s spin stays safely under 150W;
       // in ATTACK/DEFENSE (100W), cap transit spin at 2.5 rad/s to preserve buffer energy.
@@ -1467,7 +1680,10 @@ private:
       {"heat_throttled", heat_throttled_}, {"power_throttled", power_throttled_},
       {"memory_valid", vision.memory.valid},
       {"memory_pred_x", vision.memory.valid ? vision.memory.pred_x : 0.0},
-      {"memory_pred_y", vision.memory.valid ? vision.memory.pred_y : 0.0}
+      {"memory_pred_y", vision.memory.valid ? vision.memory.pred_y : 0.0},
+      {"rune_phase", ref ? ref->rune_phase : "idle"},
+      {"rune_chances", ref ? ref->rune_chances : 0},
+      {"rune_vision_ready", ref ? ref->rune_vision_ready : false}
     }.dump();
     state_->publish(message);
   }
@@ -1486,12 +1702,14 @@ private:
   rclcpp::Subscription<dji_referee_protocol::msg::RobotPosition>::SharedPtr dji_pos_;
   rclcpp::Subscription<dji_referee_protocol::msg::SentryDecisionSync>::SharedPtr dji_sentry_sync_;
   rclcpp::Subscription<std_msgs::msg::String>::SharedPtr referee_, nav_, vision_track_;
+  rclcpp::Subscription<nav_msgs::msg::OccupancyGrid>::SharedPtr navigation_map_;
   rclcpp::Publisher<example_interfaces::msg::Float32>::SharedPtr spin_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr stop_;
   rclcpp::Publisher<pb_rm_interfaces::msg::GimbalCmd>::SharedPtr scan_;
   rclcpp::Publisher<std_msgs::msg::Int32>::SharedPtr aim_, fire_;
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr priority_, stance_, state_;
   rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr ammo_;
+  rclcpp::Publisher<std_msgs::msg::UInt32>::SharedPtr rune_req_;
   bool is_red_ = true;
   bool side_auto_ = true;
   std::array<std::string, ModeNames.size()> routes_;
@@ -1504,15 +1722,18 @@ private:
   double chase_updated_at_ = 0.0;
   double chase_entered_at_ = -100.0;
   double chase_exited_at_ = -100.0;
+  double own_rune_entered_at_ = -100.0;
   std::array<double, ModeNames.size()> retry_at_{};
   std::optional<Mode> mode_;
   std::optional<double> arrived_, left_card_;
   std::size_t patrol_waypoint_ = 0;
   bool arrived_on_card_ = false;
   bool engaging_ = false;
+  double engage_entered_at_ = -100.0;
   double last_tick_ = 0.0;
   double scan_phase_ = 0.0;
   double next_purchase_ = 0.0;
+  double next_rune_request_ = 0.0;
   double progress_at_ = 0.0;
   int objective_hp_ = -1;
   int last_own_outpost_hp_ = -1;

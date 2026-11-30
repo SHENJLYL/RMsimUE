@@ -1,150 +1,179 @@
 roadmap: rm-simulator
 created: 2026-11-13
+last_reviewed: 2026-11-30
 items:
-  - slug: native-navigation
-    description: 原哨兵AMCL/地形/自定义Nav2控制器在真实传感器和车辆上的导航闭环
-    depends_on: [lidar-pointlio, ros2-sensor-control-bridge]
-    status: in-progress
-    feature: 2026-11-16-native-navigation
-    minimal_loop: true
-    notes: 已核对实际默认AMCL路径和锁定原源码，原生依赖与构建推进中；尚无导航验收
-  - slug: lidar-pointlio
-    description: 真实滚动激光扫描与原哨兵Point-LIO同源定位闭环
-    depends_on: [native-imu, ros2-sensor-control-bridge]
-    status: done
-    feature: 2026-11-16-lidar-pointlio
-    minimal_loop: true
-    notes: Windows原节点/消息、真实扫描、复位13/旋转安装11/RMUC10/原LK联合11及既有功能回归通过；未校准，不含完整导航/多车/Ubuntu
-  - slug: native-imu
-    description: 真实底盘安装点六轴IMU、独立采样、有界传输与ROS原始消息
-    depends_on: [contact-vehicle, ros2-sensor-control-bridge]
-    status: done
-    feature: 2026-11-16-native-imu
-    minimal_loop: true
-    notes: Windows最终12/自由落体3/坡面1/帧率不足11及非法配置拒绝通过，既有功能回归通过；未标定，AHRS/LiDAR/Point-LIO与Ubuntu未验收
-  - slug: ros-aim-fire
-    description: 原视觉与行为树消息驱动世界瞄准、扫描、实际训练发射和独立失效处理
-    depends_on: [ros2-sensor-control-bridge, training-combat]
-    status: done
-    feature: 2026-11-16-ros-aim-fire
-    minimal_loop: true
-    notes: Windows普通21/原LK联合20/只观察4及既有功能回归通过；仍是高层直连，云台动力学/真实视觉/完整Hub与Ubuntu未验收
-  - slug: sentry-lk-motor-loop
-    description: 用户原LK控制器经原电机消息驱动真实轮轴与舵轴反馈闭环
-    depends_on: [swerve-gyro-control, ros2-sensor-control-bridge]
-    status: done
-    feature: 2026-11-16-sentry-lk-motor-loop
-    minimal_loop: true
-    notes: Windows原LK22项与默认模式回归通过；固定1ms约0.3倍速，原LK波浪路线/实车标定/完整sentry_ws/Ubuntu仍未完成
-  - slug: swerve-gyro-control
-    description: 独立舵轮、镜头相对键盘平移、小陀螺调速与坡面主动制动
-    depends_on: [contact-vehicle]
-    status: done
-    feature: 2026-11-15-swerve-gyro-control
-    minimal_loop: true
-    notes: Windows45项/40PNG及本机LK数学适配通过；用户手感持续反馈，完整ROS电机桥和实车校准未完成
-  - slug: contact-vehicle
-    description: 原尺度AIM原生接触悬挂驱动与完整波浪通行样例
-    depends_on: [manual-aim-sentry, source-mesh-maps]
-    status: done
-    feature: 2026-11-15-contact-vehicle
-    minimal_loop: true
-    notes: Windows红蓝波浪0.35/1mps往返和8项整合通过；独立舵向、实车校准和Ubuntu未完成
-  - slug: training-combat
-    description: 手动射击、真实命中、训练HP/弹热/回合重置
-    depends_on: [manual-aim-sentry]
-    status: done
-    feature: 2026-11-15-training-combat
-    minimal_loop: true
-    notes: 14项原生训练检查与18项操控回归；不是官方裁判或联机验收
   - slug: vehicle-package-v1
     description: 实现车辆包 v1 校验、受限 URDF 解析、规范化导出、两个示例和运行预检
     depends_on: []
     status: done
     feature: 2026-11-13-vehicle-package-v1
     minimal_loop: false
-    notes: 仅离线资源与环境检查，不等于 UE 或 ROS 闭环
-  - slug: native-sentry-profile
-    description: 在 Windows 与 Ubuntu 构建并回放同一份 sentry_ws 算法源码
-    depends_on: [vehicle-package-v1]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: 不采用 WSL，不用替代算法冒充原程序
+    notes: 离线资源与环境检查已通过
   - slug: manual-aim-sentry
     description: 使用用户现有 AIM 哨兵资产，在 UE 实现手动底盘、云台与相机样例
     depends_on: [vehicle-package-v1]
     status: done
     feature: 2026-11-13-manual-aim-sentry
     minimal_loop: true
-    notes: Windows手动首样例已运行；18操控+9碰撞检查通过，Ubuntu及校准动力学仍未完成
-  - slug: ue-vehicle-runtime
-    description: 在 UE5 加载受支持车辆并验证几何、惯量、关节与驱动
-    depends_on: [vehicle-package-v1]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: AIM接触样例已有原生证据；通用车型、独立舵向和实车惯量验证仍需完成
-  - slug: ros2-sensor-control-bridge
-    description: 连接原生 ROS 2 的时钟、控制、TF、传感器与失效处理
-    depends_on: [native-sentry-profile, ue-vehicle-runtime]
-    status: in-progress
-    feature: 2026-11-16-ros2-native-bridge
-    minimal_loop: false
-    notes: Windows速度/原LK电流/高层瞄准射击/相机/IMU/LiDAR及原Point-LIO切片已验收；完整算法/传感器校准/Ubuntu尚未完成
-  - slug: single-sentry-closed-loop
-    description: 两端分别运行同源哨兵完成真实感知、导航和决策最小闭环
-    depends_on: [ros2-sensor-control-bridge]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: 后续自主算法闭环，独立真值用于评测；用户先要求手动样例
-  - slug: rmul-referee-v1
-    description: 建立明确赛季的 RMUL 发射、命中、裁判与行为响应闭环
-    depends_on: [single-sentry-closed-loop]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: 按规则逐项记录覆盖范围
-  - slug: authoritative-multiplayer
-    description: 多台原生算法客户端加入同一权威比赛并验证断线和身份隔离
-    depends_on: [rmul-referee-v1]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: 连接成功不等于比赛验收通过
-  - slug: sensor-physics-calibration
-    description: 以实测依据校准光影成像、传感器采样和车辆动力学
-    depends_on: [single-sentry-closed-loop]
-    status: planned
-    feature: null
-    minimal_loop: false
-    notes: 保存误差与性能预算
+    notes: Windows手动首样例已验收（18操控+9碰撞）
   - slug: map-package-v1
     description: 通过地图包切换场地并保持碰撞、导航、出生点与比赛区域一致
     depends_on: [manual-aim-sentry]
     status: done
     feature: 2026-11-15-map-package-v1
     minimal_loop: false
-    notes: 平地box地图加载/导航栅格/区域合同先于裁判实现；不代表完整比赛规则
+    notes: 平地地图加载、导航栅格与区域合同已通过
   - slug: source-mesh-maps
     description: RMUC2027默认静态地图和WT CDK地形示例
     depends_on: [manual-aim-sentry, map-package-v1]
     status: done
     feature: 2026-11-15-source-mesh-maps
     minimal_loop: false
-    notes: Windows各7项地形检查通过；不等于完整战雷地图/比赛/物理
+    notes: RMUC 2027 官方 V1.0.0 几何、MuJoCo 碰撞与波浪平台长玻璃墙已通过
+  - slug: contact-vehicle
+    description: 原尺度AIM原生接触悬挂驱动与完整波浪通行样例
+    depends_on: [manual-aim-sentry, source-mesh-maps]
+    status: done
+    feature: 2026-11-15-contact-vehicle
+    minimal_loop: true
+    notes: Windows红蓝波浪往返与MuJoCo真实接触通过
+  - slug: swerve-gyro-control
+    description: 独立舵轮、镜头相对键盘平移、小陀螺调速与坡面主动制动
+    depends_on: [contact-vehicle]
+    status: done
+    feature: 2026-11-15-swerve-gyro-control
+    minimal_loop: true
+    notes: Windows 45项原生检查通过
+  - slug: training-combat
+    description: 手动射击、真实命中、训练HP/弹热/回合重置
+    depends_on: [manual-aim-sentry]
+    status: done
+    feature: 2026-11-15-training-combat
+    minimal_loop: true
+    notes: 14项原生训练检查与18项操控回归通过
+  - slug: ros2-sensor-control-bridge
+    description: 连接原生 ROS 2 的时钟、控制、TF、多车命名空间/端口隔离、传感器与外部工作空间解耦接入
+    depends_on: [contact-vehicle, training-combat]
+    status: done
+    feature: 2026-11-16-ros2-native-bridge
+    minimal_loop: true
+    notes: Windows多车端口与命名空间隔离、外部sentry_ws接入、相机/IMU/LiDAR/裁判/自瞄桥接已跑通；跨机网络会话由 authoritative-multiplayer 承接
+  - slug: sentry-lk-motor-loop
+    description: 用户原LK控制器经原电机消息驱动真实轮轴与舵轴反馈闭环
+    depends_on: [swerve-gyro-control, ros2-sensor-control-bridge]
+    status: done
+    feature: 2026-11-16-sentry-lk-motor-loop
+    minimal_loop: true
+    notes: Windows原LK22项与默认模式回归通过
+  - slug: ros-aim-fire
+    description: 原视觉与行为树消息驱动世界瞄准、扫描、实际射击和独立失效处理
+    depends_on: [ros2-sensor-control-bridge, training-combat]
+    status: done
+    feature: 2026-11-16-ros-aim-fire
+    minimal_loop: true
+    notes: Windows普通与原LK联合闭环通过
+  - slug: native-imu
+    description: 真实底盘安装点六轴IMU、独立采样、有界传输与ROS原始消息
+    depends_on: [contact-vehicle, ros2-sensor-control-bridge]
+    status: done
+    feature: 2026-11-16-native-imu
+    minimal_loop: true
+    notes: Windows 200Hz原生IMU及防断连缓冲上限已验收
+  - slug: lidar-pointlio
+    description: 真实滚动激光扫描与原哨兵Point-LIO同源定位闭环
+    depends_on: [native-imu, ros2-sensor-control-bridge]
+    status: done
+    feature: 2026-11-16-lidar-pointlio
+    minimal_loop: true
+    notes: Windows Mid-360滚动扫描与原Point-LIO闭环通过
+  - slug: native-navigation
+    description: 原哨兵AMCL/地形/曲率MPC与Nav2脱困在真实传感器和车辆上的导航闭环
+    depends_on: [lidar-pointlio, ros2-sensor-control-bridge]
+    status: done
+    feature: 2026-11-16-native-navigation
+    minimal_loop: true
+    notes: Windows 6车实战导航、高地防掉台阶与贴墙/内拐角双重脱困已落地
+  - slug: single-sentry-closed-loop
+    description: Windows端单车及双哨兵完整视觉自瞄、大小能量机关、定位导航与行为树闭环（含手操步兵解耦自瞄）
+    depends_on: [native-navigation, ros-aim-fire]
+    status: done
+    feature: null
+    minimal_loop: true
+    notes: Windows 6车对局0断连、红蓝大小符4/4实测全过、步兵解耦手操与装甲板锁定HUD、席位切换38/38通过；Ubuntu同源归入后置 native-sentry-profile
+  - slug: rmul-referee-v1
+    description: RMUC 2027 基础单机权威裁判与6车对抗闭环（血量/热量/功率/复活/买活/17mm买弹/能量机关/前哨站/基地/飞镖）
+    depends_on: [single-sentry-closed-loop]
+    status: done
+    feature: null
+    minimal_loop: true
+    notes: 涵盖RMUC 2027基础对抗、飞镖、补给标签视觉、高地跨越与6车裁判；余下完整2027规则由 rmuc2027-* 系列补齐
+  - slug: rmuc2027-economy-and-traversal
+    description: 严格按RMUC 2027 V1.0.0 §§5.3–5.6补齐完整经济/资源/经验与地形跨越增益裁判（远程回血、42mm账本与屏蔽、科技核心1–4级持续金币与等级上限接口、公路/跨越隧道/穿越隧道/双跨越50%防御/首次跨越+300XP、步兵1–10级性能与手操经济交互）
+    depends_on: [rmul-referee-v1]
+    status: done
+    feature: null
+    minimal_loop: true
+    notes: 已于2026-11-30完成并验收（RMUC_ECONOMY_TRAVERSAL_PROOF 76/76全过）；同步统一飞镖/指挥手/新增经济与地形跨越UI为莱茵Lab 3D光学玻璃风格，并修复自动哨兵音效与增益UI串入人控席位的问题
+  - slug: rmuc2027-radar-and-adaptive-armor
+    description: 按RMUC 2027 V1.0.0 §5.7.4实现游戏化雷达系统：红蓝高台物理视线遮挡扫描、逐车标记进度P∈[0,150]与15%/20%易伤、双倍易伤、3级电磁干扰波博弈、小地图战争迷雾解封、指挥手莱茵Lab雷达面板与高台视角，以及轻量AI雷达指挥（§5.2自适应装甲明确先不做）
+    depends_on: [rmuc2027-economy-and-traversal]
+    status: done
+    feature: null
+    minimal_loop: false
+    notes: 已于2026-11-30完成并验收（RMUC_ECONOMY_TRAVERSAL_PROOF 105/105全过）；瓶颈记录：缺少独立雷达站模型且单机算力难以承载多卡雷达视觉算法与雷达-车通信，长期仍希望支持真实雷达，当前以游戏化视线扫描落地完整§5.7.4体验；§5.2自适应装甲经用户确认先不做，留待后续补齐
+  - slug: rmuc2027-aerial-system
+    description: 按RMUC 2027 V1.0.0 §§3.2.1/4.3.2.2/5.1.1/7.2.2.3实现中央机库平台与4架全自动微型空中机器人（45°严格贴合官方CAD停机坪、全封闭护罩四旋翼全轮廓不超停机坪投影、6-DOF动力学、4Wh电池续航自动返航换电、前哨站中部装甲/基地装甲200冲击伤害、单次撞击触发率≤25%、R47/R48/R49判罚与自主巡飞俯冲AI）
+    depends_on: [rmuc2027-radar-and-adaptive-armor]
+    status: done
+    feature: null
+    minimal_loop: false
+    notes: 已于2026-11-30完成并验收（RMUC_ECONOMY_TRAVERSAL_PROOF 145/145全过）；45°对齐官方CAD中央机库平台(±1.0324m, ±1.0324m, Z=1.600m ROS)，4机全轮廓严格位于停机坪俯视投影内，全自主无操作手开关，单次撞击成功率≤25%
+  - slug: ue-vehicle-runtime
+    description: 沉淀开放式新车辆接入兼容契约、车-场解耦边界与最小参考模板（不设封闭车辆包格式限制，支持外部异构车辆参照哨兵/步兵方式自由对接，并显式标注当前妥协项与预留扩展接口）
+    depends_on: [rmul-referee-v1]
+    status: done
+    feature: null
+    minimal_loop: false
+    notes: 已于2026-11-30完成：移除MatchRoster中aim_sentry字面量锁并支持按席位mesh_rig_file覆盖；产出docs/guides/open-vehicle-integration.md与assets/vehicles/templates/minimal_open_vehicle/；sentry_omni与training_diff双异构车辆包validate通过
+  - slug: rmuc2027-heavy-robot
+    description: 接入RMUC 2027重装机器人实体（合并原英雄+工程），完成能量单元抓取、科技核心6-DOF 1–4级装配与工作台安装模块化42mm发射机构
+    depends_on: [rmuc2027-economy-and-traversal, ue-vehicle-runtime]
+    status: planned
+    feature: null
+    minimal_loop: false
+    notes: 条件后置：待重装机械/模型就绪后接入，直接消费 rmuc2027-economy-and-traversal 裁判接口
+  - slug: authoritative-multiplayer
+    description: 多台原生算法客户端跨电脑加入同一权威比赛，实现统一信封、身份隔离、断线归零、epoch重置与战报归档
+    depends_on: [rmuc2027-economy-and-traversal, rmuc2027-radar-and-adaptive-armor, rmuc2027-aerial-system]
+    status: planned
+    feature: null
+    minimal_loop: false
+    notes: 按用户2026-11-29指示后置于所有单机核心功能定型之后再做
+  - slug: sensor-physics-calibration
+    description: 以实测依据校准光影成像、传感器采样和车辆动力学并建立量化回归评测
+    depends_on: [single-sentry-closed-loop]
+    status: planned
+    feature: null
+    minimal_loop: false
+    notes: 后置阶段；保存实测误差曲线与性能预算
+  - slug: native-sentry-profile
+    description: 在原生 Ubuntu 上使用同一份外部算法源码完成构建、回放与闭环验收
+    depends_on: [single-sentry-closed-loop]
+    status: planned
+    feature: null
+    minimal_loop: false
+    notes: 按用户2026-11-29指示暂不计入当前阶段，后置处理
   - slug: wt-existing-map
-    description: 按最新指令直接转换东欧或弗兰德斯原场景
+    description: 战雷弗兰德斯原场景完整导入、材质与运行时验收
     depends_on: [source-mesh-maps]
     status: in-progress
     feature: 2026-11-15-wt-existing-map
     minimal_loop: false
-    notes: 当前优先弗兰德斯；完整几何、材质、布局和实际UE验收仍在推进
+    notes: 独立地图支线，不阻塞RMUC 2027主线
   - slug: rmuc-roles-and-radar
     description: 扩展 RMUC 角色与雷达规则并按赛季验收比赛流程
     depends_on: [authoritative-multiplayer, sensor-physics-calibration, map-package-v1]
-    status: planned
+    status: dropped
     feature: null
     minimal_loop: false
-    notes: 列出所有尚未支持规则，不承诺一次完整复刻
+    notes: 已于2026-11-29按RMUC 2027 V1.0.0拆分为 rmuc2027-economy-and-traversal、rmuc2027-radar-and-adaptive-armor、rmuc2027-aerial-system 与 rmuc2027-heavy-robot

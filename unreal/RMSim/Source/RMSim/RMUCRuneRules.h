@@ -31,6 +31,7 @@ public:
         int BigUsed = 0;
         int Hits = 0;
         int RingTotal = 0;
+        int RequesterRobot = 0;
         bool bOptionalSecond = false;
         double AttemptUntil = 0.;
         double NextGroupAt = 0.;
@@ -81,11 +82,12 @@ public:
         return 1 + int(Now >= 255.) + int(Now >= 330.) - Side.BigUsed;
     }
 
-    bool Request(bool bRed)
+    bool Request(bool bRed, int Requester = 7)
     {
         Face& Side = Faces[bRed ? 0 : 1];
         if (Side.State != Phase::Idle || Available(bRed) <= 0) return false;
         Side.State = Phase::Activating;
+        Side.RequesterRobot = Requester;
         Side.bBig = Now >= 180.;
         if (Side.bBig)
         {
@@ -125,6 +127,7 @@ public:
             {
                 Side.State = Phase::Idle;
                 Side.Targets = Side.Lit = Side.Confirmed = Side.Groups = 0;
+                Side.RequesterRobot = 0;
             }
             else if (Side.Targets == 0 && Now >= Side.NextGroupAt) ChooseGroup(Side);
             else if (Side.Targets != 0 && Now >= Side.HitUntil)
@@ -171,6 +174,7 @@ private:
         Side.Groups = Side.Lit = Side.AttackPercent = Side.DefencePercent = 0;
         Side.CoolingMultiplier = 1;
         Side.BuffSuppressedUntil = 0.;
+        Side.RequesterRobot = 0;
     }
 
     int Pick(int Count) { return std::uniform_int_distribution<int>(0, Count - 1)(Random); }

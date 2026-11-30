@@ -1,0 +1,61 @@
+{
+  "schema_version": 1,
+  "id": "custom_robot_template",
+  "display_name": "Custom RMUC Robot Template (uncalibrated)",
+  "model": {
+    "format": "urdf",
+    "path": "model/robot.urdf"
+  },
+  "control": {
+    "type": "holonomic",
+    "base_link": "base_link",
+    "wheel_joints": [
+      "wheel_0_joint",
+      "wheel_1_joint",
+      "wheel_2_joint",
+      "wheel_3_joint"
+    ],
+    "gimbal": {
+      "yaw_joint": "yaw_joint",
+      "pitch_joint": "pitch_joint"
+    },
+    "limits": {
+      "linear_mps": 3.5,
+      "angular_rps": 5.0
+    }
+  },
+  "sensors": [
+    {
+      "id": "aim_camera",
+      "type": "camera",
+      "parent_link": "pitch_link",
+      "origin": { "xyz": [0.12, 0.0, 0.025], "rpy": [0.0, 0.0, 0.0] },
+      "rate_hz": 15,
+      "parameters": {
+        "width": 1280,
+        "height": 720,
+        "horizontal_fov_rad": 1.3089969
+      }
+    },
+    {
+      "id": "chassis_imu",
+      "type": "imu",
+      "parent_link": "base_link",
+      "origin": { "xyz": [0.0, 0.0, 0.15], "rpy": [0.0, 0.0, 0.0] },
+      "rate_hz": 200,
+      "parameters": {}
+    },
+    {
+      "id": "navigation_lidar",
+      "type": "lidar",
+      "parent_link": "base_link",
+      "origin": { "xyz": [0.0, 0.0, 0.30], "rpy": [0.0, 0.0, 0.0] },
+      "rate_hz": 10,
+      "parameters": {
+        "horizontal_samples": 720,
+        "range_min_m": 0.1,
+        "range_max_m": 30.0
+      }
+    }
+  ]
+}

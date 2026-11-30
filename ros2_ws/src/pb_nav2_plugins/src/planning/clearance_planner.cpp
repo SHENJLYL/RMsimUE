@@ -111,19 +111,53 @@ public:
     return std::max(0.0, std::min(value - 0.72 * resolution_, boundary));
   }
 
+  bool isLethal(Point p) const
+  {
+    const int x = static_cast<int>(std::floor((p.x - origin_.x) / resolution_));
+    const int y = static_cast<int>(std::floor((p.y - origin_.y) / resolution_));
+    if (x < 0 || y < 0 || x >= width_ || y >= height_) {return true;}
+    return costs_[index(x, y)] >= nav2_costmap_2d::LETHAL_OBSTACLE;
+  }
+
+  // Ensures snapping never jumps across a thin 1-cell barrier such as a highland cliff wall.
+  bool segmentAvoidsWall(Point from, Point to) const
+  {
+    const Point delta = to - from;
+    const double len = delta.length();
+    if (!std::isfinite(len) || len <= 1e-6) {return true;}
+    const bool start_blocked = isLethal(from);
+    const int steps = std::max(2, static_cast<int>(std::ceil(len / (resolution_ * 0.4))));
+    bool left_initial_block = !start_blocked;
+    for (int i = 1; i <= steps; ++i) {
+      const double frac = double(i) / steps;
+      const double d_here = len * frac;
+      const bool blocked = isLethal(from + delta * frac);
+      if (!left_initial_block) {
+        if (!blocked) {
+          left_initial_block = true;
+        } else if (d_here > 0.14) {
+          return false;
+        }
+      } else if (blocked) {
+        return false;
+      }
+    }
+    return left_initial_block;
+  }
+
   std::optional<Point> findNearestClear(Point center, double min_clearance, double max_radius = 0.75) const
   {
     if (at(center) >= min_clearance) {return center;}
     const double step = std::max(0.05, resolution_);
     for (double r = step; r <= max_radius + 1e-6; r += step) {
-      const int samples = std::max(12, static_cast<int>(std::ceil(2.0 * 3.141592653589793 * r / step)));
+      const int samples = std::max(16, static_cast<int>(std::ceil(2.0 * 3.141592653589793 * r / step)));
       Point best{};
       double best_clear = -1.0;
       for (int i = 0; i < samples; ++i) {
         const double ang = (2.0 * 3.141592653589793 * i) / samples;
         const Point cand{center.x + r * std::cos(ang), center.y + r * std::sin(ang)};
         const double c = at(cand);
-        if (c >= min_clearance && c > best_clear) {
+        if (c >= min_clearance && c > best_clear && segmentAvoidsWall(center, cand)) {
           best_clear = c;
           best = cand;
         }
@@ -134,13 +168,14 @@ public:
   }
 
   template<typename Iterator, typename Position>
-  bool clearRoute(Point start, Iterator first, Iterator last, Position position) const
+  bool clearRoute(
+    Point start, Iterator first, Iterator last, Position position,
+    double minimum = 0.41, double goal_minimum = 0.33) const
   {
-    constexpr double minimum = 0.41;
-    constexpr double goal_minimum = 0.33;
     if (first == last) {return false;}
     const double start_clear = at(start);
     const double start_floor = std::min(0.22, start_clear);
+    const bool start_free = !isLethal(start);
     double total_len = 0.0;
     {
       Point prev = start;
@@ -163,6 +198,8 @@ public:
         const double frac = double(i)/steps;
         const double d_here = traversed + length * frac;
         const double d_rem = std::max(0.0, total_len - d_here);
+        const Point sample = start + delta * frac;
+        if (start_free && isLethal(sample)) {return false;}
         double req = minimum;
         if (d_here < 1.00) {
           req = std::min(req, start_floor + (minimum - start_floor) * (d_here / 1.00));
@@ -170,7 +207,7 @@ public:
         if (d_rem < 0.45) {
           req = std::min(req, goal_minimum + (minimum - goal_minimum) * (d_rem / 0.45));
         }
-        if (!(at(start+delta*frac) >= req)) {return false;}
+        if (!(at(sample) >= req)) {return false;}
       }
       traversed += length;
       start = end;
@@ -449,7 +486,8 @@ public:
     // Recompute the whole route at finer spacing if the first smoothed route
     // is blocked. Short plans and the connection from the current pose use
     // exactly the same segment clearance check as long plans.
-    const auto validated_curve = [&](const nav_msgs::msg::Path & seed,double spacing) {
+    const auto validated_curve = [&](const nav_msgs::msg::Path & seed, double spacing,
+        double min_clear = 0.41, double goal_clear = 0.33, double opt_margin = -1.0) {
       std::vector<Point> empty;
       if (seed.poses.empty()) {return empty;}
       auto anchors=resample(seed,spacing);
@@ -461,8 +499,10 @@ public:
       }
       anchors.front()=pointOf(start);
       anchors.back()=pointOf(plan_goal);
-      auto smooth=anchors.size()==1 ? anchors : interpolate(optimize(grid,anchors,margin_,escape_));
-      return grid.clearRoute(pointOf(start),smooth.begin(),smooth.end(),[](Point p){return p;}) ? smooth : empty;
+      const double use_margin = opt_margin > 0.0 ? opt_margin : margin_;
+      auto smooth=anchors.size()==1 ? anchors : interpolate(optimize(grid,anchors,use_margin,escape_));
+      return grid.clearRoute(pointOf(start),smooth.begin(),smooth.end(),[](Point p){return p;},
+        min_clear, goal_clear) ? smooth : empty;
     };
     curve=validated_curve(raw,.60);
     if (curve.empty() && grid.at(pointOf(plan_start))>=.34 && grid.at(pointOf(plan_goal))>=.32) {
@@ -472,30 +512,14 @@ public:
       curve=validated_curve(second,.32);
       if (!curve.empty()) {RCLCPP_INFO(logger_, "Validated complete replacement route");}
     }
+    if (curve.empty() && grid.at(pointOf(plan_start))>=.28 && grid.at(pointOf(plan_goal))>=.28) {
+      // Narrow-corridor fallback when dynamic vehicles temporarily narrow a ramp below 0.41 m
+      // while remaining strictly clear of lethal cells and physical chassis half-width (0.27 m).
+      const auto narrow = grid.clearanceSeed(plan_start, plan_goal, std::min(margin_, 0.50), 0.31);
+      curve = validated_curve(narrow, .28, 0.33, 0.30, std::min(margin_, 0.50));
+      if (!curve.empty()) {RCLCPP_INFO(logger_, "Validated narrow-corridor fallback route");}
+    }
     if (curve.empty()) {
-      // If we still have a valid cached route for the same goal, reuse it instead of aborting into BackUp!
-      if (!cached_.poses.empty() && cached_.header.frame_id == goal.header.frame_id &&
-        (cached_goal_ - pointOf(goal)).length() < 1e-5)
-      {
-        const auto limit = std::min(cached_.poses.size(), progress_ + 160);
-        auto candidate = progress_;
-        double distance = std::numeric_limits<double>::infinity();
-        for (size_t i = progress_; i < limit; ++i) {
-          const double current = (pointOf(cached_.poses[i]) - pointOf(start)).length();
-          if (current < distance) {distance = current; candidate = i;}
-        }
-        if (distance <= 1.20) {
-          progress_ = candidate;
-          nav_msgs::msg::Path path;
-          path.header = cached_.header;
-          path.header.stamp = start.header.stamp;
-          path.poses.assign(cached_.poses.begin() + candidate, cached_.poses.end());
-          path.poses.back().pose.orientation = goal.pose.orientation;
-          RCLCPP_WARN_THROTTLE(logger_,*clock_,1000,"Reusing cached route (dist=%.2f, start clearance=%.3f)",
-            distance, grid.at(pointOf(start)));
-          return path;
-        }
-      }
       cached_.poses.clear();
       RCLCPP_WARN_THROTTLE(logger_,*clock_,1000,"Rejected full route: start clearance %.3f, goal %.3f",
         grid.at(pointOf(start)),grid.at(pointOf(goal)));

@@ -1,0 +1,50 @@
+{
+  "date": "2026-11-29",
+  "platform": "Windows native UE 5.8, MuJoCo and ROS 2 Humble",
+  "commands": {
+    "ue_build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/unreal/Build-ImportLab.ps1 -EngineRoot E:/simulator-tools/UE_5.8",
+    "bridge_build": "tools/environment/run-env.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File tools/environment/Build-RosBridge.ps1",
+    "vision_build": "tools/environment/Build-Vision.ps1",
+    "match_preflight": "tools/unreal/Start-Simulator.ps1 -EngineRoot E:/simulator-tools/UE_5.8 -MatchRoster <roster> -DryRun",
+    "native": "tools/environment/run-env.ps1 python -B tests/referee/verify_manual_aim_windows.py artifacts/verification/rmuc-manual-aim-20261129/sim-clock artifacts/unreal/match-autonomy-20261125T044402Z/camera-fixture/map.json E:/simulator-tools/UE_5.8/Engine/Binaries/Win64/UnrealEditor.exe -1.7",
+    "launcher_regression": "python -B -m unittest discover -s tests/control -p test_match_launcher.py",
+    "navigation_regression": "python -B -m unittest discover -s tests/control -p test_navigation_console.py",
+    "protocol_regression": "python -B -m unittest discover -s ros2_ws/src/rmsim_bridge/test -p test_protocol.py"
+  },
+  "exit_status": {
+    "ue_build": 0,
+    "bridge_build": 0,
+    "vision_build": 0,
+    "match_preflight": 0,
+    "native": 0,
+    "launcher_regression": 0,
+    "navigation_regression": 0,
+    "protocol_regression": 0
+  },
+  "sha256": {
+    "UnrealEditor-RMSim.dll": "526e3dbb627a714288024547471658979bb0b951e1d47656d7aa74b8d3b64ab5",
+    "vision_node.exe": "fa7891b99c9838b175d54b84c9d43b003c08c550220a0ae752f022392df37ab9",
+    "aim_adapter.py": "a631a778295ca84eb15d2f94bf59eed7864f9eac8c979fb19dacee67f6303cc0",
+    "node.py": "16f2671c12a5b5b45d5219c7af2b2ccfc14ea7b61926c4ad4d381fec63fa3ef5"
+  },
+  "passed": {
+    "native_checks": 10,
+    "launcher_checks": 6,
+    "navigation_checks": 12,
+    "protocol_checks": 18,
+    "sampled_rgb_frames": 149,
+    "frame_extent_px": [1280, 720],
+    "scope_horizontal_fov_deg": [30, 15],
+    "tracking_state_samples": 112,
+    "right_only_referee_shots": 0,
+    "left_click_referee_shots": 3
+  },
+  "failed_runs": {
+    "first": "Missing vehicle ID in test roster",
+    "retest": "Existing vision required the autonomous seat state",
+    "vision-accepted": "No lock before switching the vision node to simulation time",
+    "full-target": "The full target was visible, but the vision node still used system time"
+  },
+  "coverage": "Blue manual seat with one facing red S7 and scripted control input, actual rendered viewport, ROS 2 images, vision and referee. Physical mouse/keyboard, Ubuntu native, and end-to-end performance in a full mixed roster remain outside this run.",
+  "native_receipt": "artifacts/verification/rmuc-manual-aim-20261129/sim-clock/receipt.json"
+}

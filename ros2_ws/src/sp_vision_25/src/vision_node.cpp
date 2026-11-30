@@ -405,6 +405,7 @@ public:
     sim_challenger_.reset();
     track_visible_ = false;
     last_solution_.reset();
+    armor_world_dir_dist_.reset();
     enemy_world_xy_.reset();
     enemy_world_vel_ = {0.0, 0.0};
     enemy_xy_stamp_s_ = 0.0;
@@ -746,8 +747,10 @@ private:
     const bool aim_ok = d.contains("aim") && d["aim"].is_object();
     const bool aim_enabled = aim_ok && d["aim"].contains("enabled") && d["aim"]["enabled"].is_boolean() && d["aim"]["enabled"].get<bool>();
     const bool has_match_fire = aim_ok && d["aim"].contains("match_fire");
+    const bool manual_assist = aim_ok && d["aim"].contains("manual_assist") &&
+      d["aim"]["manual_assist"].is_boolean() && d["aim"]["manual_assist"].get<bool>();
 
-    sim_match_ = state_fresh && match_autonomy && aim_enabled && has_match_fire;
+    sim_match_ = state_fresh && ((match_autonomy && aim_enabled && has_match_fire) || manual_assist);
     if (sim_match_ && d["aim"].contains("stamp_ns") &&
         d["aim"].contains("world_yaw_rad") && d["aim"].contains("world_pitch_rad"))
     {
@@ -990,6 +993,46 @@ private:
     debug_pub_->publish(out);
   }
 
+  void publish_track(int64_t now)
+  {
+    nlohmann::json track_json;
+    track_json["stamp_ns"] = now;
+    track_json["session"] = identity_ ? identity_->first : nlohmann::json(nullptr);
+    track_json["epoch"] = identity_ ? identity_->second : nlohmann::json(nullptr);
+    if (track_name_.has_value()) {
+      track_json["track_id"] = track_id_;
+      const auto lit = kArmorLabelIds.find(*track_name_);
+      track_json["label"] = (lit != kArmorLabelIds.end()) ? nlohmann::json(lit->second) : nlohmann::json(nullptr);
+      track_json["observation_stamp_ns"] = track_stamp_;
+    } else {
+      track_json["track_id"] = nullptr;
+      track_json["label"] = nullptr;
+      track_json["observation_stamp_ns"] = nullptr;
+    }
+    track_json["visible"] = track_visible_;
+    track_json["firing"] = command_firing_;
+    if (fire_permitted_.has_value()) {
+      track_json["fire_permit"] = fire_gate_open(now);
+    } else {
+      track_json["fire_permit"] = nullptr;
+    }
+    track_json["target_priority"] = target_priority_;
+    track_json["distance_m"] = last_solution_ ? nlohmann::json(round_dec(last_solution_->distance_m, 2)) : nlohmann::json(nullptr);
+    track_json["armor_yaw"] = armor_world_dir_dist_ ? nlohmann::json(round_dec((*armor_world_dir_dist_)[0], 4)) : nlohmann::json(nullptr);
+    track_json["armor_pitch"] = armor_world_dir_dist_ ? nlohmann::json(round_dec((*armor_world_dir_dist_)[1], 4)) : nlohmann::json(nullptr);
+    track_json["armor_dist_m"] = armor_world_dir_dist_ ? nlohmann::json(round_dec((*armor_world_dir_dist_)[2], 3)) : nlohmann::json(nullptr);
+    track_json["self_x"] = self_pos_m_ ? nlohmann::json(round_dec((*self_pos_m_)[0], 2)) : nlohmann::json(nullptr);
+    track_json["self_y"] = self_pos_m_ ? nlohmann::json(round_dec((*self_pos_m_)[1], 2)) : nlohmann::json(nullptr);
+    track_json["enemy_x"] = enemy_world_xy_ ? nlohmann::json(round_dec(enemy_world_xy_->first, 2)) : nlohmann::json(nullptr);
+    track_json["enemy_y"] = enemy_world_xy_ ? nlohmann::json(round_dec(enemy_world_xy_->second, 2)) : nlohmann::json(nullptr);
+    track_json["enemy_vx"] = enemy_world_xy_ ? round_dec(enemy_world_vel_.first, 2) : 0.0;
+    track_json["enemy_vy"] = enemy_world_xy_ ? round_dec(enemy_world_vel_.second, 2) : 0.0;
+
+    std_msgs::msg::String tmsg;
+    tmsg.data = track_json.dump();
+    track_pub_->publish(tmsg);
+  }
+
   void watchdog()
   {
     const int64_t now = now_ns();
@@ -1017,39 +1060,7 @@ private:
       stop_firing(now);
     }
 
-    nlohmann::json track_json;
-    track_json["stamp_ns"] = now;
-    track_json["session"] = identity_ ? identity_->first : nlohmann::json(nullptr);
-    track_json["epoch"] = identity_ ? identity_->second : nlohmann::json(nullptr);
-    if (track_name_.has_value()) {
-      track_json["track_id"] = track_id_;
-      const auto lit = kArmorLabelIds.find(*track_name_);
-      track_json["label"] = (lit != kArmorLabelIds.end()) ? nlohmann::json(lit->second) : nlohmann::json(nullptr);
-      track_json["observation_stamp_ns"] = track_stamp_;
-    } else {
-      track_json["track_id"] = nullptr;
-      track_json["label"] = nullptr;
-      track_json["observation_stamp_ns"] = nullptr;
-    }
-    track_json["visible"] = track_visible_;
-    track_json["firing"] = command_firing_;
-    if (fire_permitted_.has_value()) {
-      track_json["fire_permit"] = fire_gate_open(now);
-    } else {
-      track_json["fire_permit"] = nullptr;
-    }
-    track_json["target_priority"] = target_priority_;
-    track_json["distance_m"] = last_solution_ ? nlohmann::json(round_dec(last_solution_->distance_m, 2)) : nlohmann::json(nullptr);
-    track_json["self_x"] = self_pos_m_ ? nlohmann::json(round_dec((*self_pos_m_)[0], 2)) : nlohmann::json(nullptr);
-    track_json["self_y"] = self_pos_m_ ? nlohmann::json(round_dec((*self_pos_m_)[1], 2)) : nlohmann::json(nullptr);
-    track_json["enemy_x"] = enemy_world_xy_ ? nlohmann::json(round_dec(enemy_world_xy_->first, 2)) : nlohmann::json(nullptr);
-    track_json["enemy_y"] = enemy_world_xy_ ? nlohmann::json(round_dec(enemy_world_xy_->second, 2)) : nlohmann::json(nullptr);
-    track_json["enemy_vx"] = enemy_world_xy_ ? round_dec(enemy_world_vel_.first, 2) : 0.0;
-    track_json["enemy_vy"] = enemy_world_xy_ ? round_dec(enemy_world_vel_.second, 2) : 0.0;
-
-    std_msgs::msg::String tmsg;
-    tmsg.data = track_json.dump();
-    track_pub_->publish(tmsg);
+    publish_track(now);
 
     if (now - last_diagnostic_ >= 2'000'000'000LL) {
       last_diagnostic_ = now;
@@ -1199,6 +1210,7 @@ private:
       tracked->yaw_rate, tracked->pitch_rate,
       eval_yaw, eval_pitch, tracked->track_hits, target_kind);
     last_solution_ = sol;
+    armor_world_dir_dist_ = std::array<double, 3>{tracked->yaw, tracked->pitch, tracked->dist};
     last_yaw_rate_ = tracked->yaw_rate;
 
     if (self_pos_m_.has_value() && !is_structure && tracked->track_hits >= 3 && sol.distance_m <= 8.0) {
@@ -1225,6 +1237,7 @@ private:
       robot_alive_ && behavior_active(now) && fire_gate_open(now);
     const int64_t cmd_stamp = sim_state_seen_ ? std::max(stamp, now - 20'000'000LL) : stamp;
     publish_cmd(sol, cmd_stamp, can_shoot);
+    publish_track(now);
     publish_debug_image(bgr, dets, best, sol, can_shoot, msg->header);
 
     nlohmann::json st;
@@ -1291,6 +1304,7 @@ private:
   int64_t track_stamp_{0};
   bool track_visible_{false};
   std::optional<AimSolution> last_solution_;
+  std::optional<std::array<double, 3>> armor_world_dir_dist_;
   double last_yaw_rate_{0.0};
   bool command_firing_{false};
   bool permitted_{false};

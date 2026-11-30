@@ -14,7 +14,8 @@ from std_msgs.msg import String, UInt32
 from tf2_msgs.msg import TFMessage
 
 from .protocol import (ProtocolError, command_packet, identifier, intrinsics,
-                       match_ammo_purchase_packet, match_stance_packet, validate_state)
+                       match_ammo_purchase_packet, match_rune_activate_packet,
+                       match_stance_packet, validate_state)
 from .transport import LoopbackClient
 
 
@@ -65,6 +66,7 @@ class BridgeNode(Node):
         self.match_stance = None
         self.stance_sent_at = 0.
         self.ammo_request_sent_at = 0.
+        self.rune_request_sent_at = 0.
         self.generation = 0
         from .imu import ImuPublisher
         self.imu=ImuPublisher(self)
@@ -84,6 +86,7 @@ class BridgeNode(Node):
             self.aim=AimAdapter(self)
             self.create_subscription(String, prefix + '/sentry_stance_cmd', self.on_match_stance, control)
             self.create_subscription(UInt32, prefix + '/behavior/ammo_purchase', self.on_match_ammo_purchase, control)
+            self.create_subscription(UInt32, prefix + '/behavior/rune_request', self.on_match_rune_request, control)
         # use_sim_time may be true for algorithm nodes. This I/O timer must keep running
         # before the first /clock message and through pauses or simulator restarts.
         self.wall_clock = Clock(clock_type=ClockType.STEADY_TIME)
@@ -124,6 +127,20 @@ class BridgeNode(Node):
         if self.transport.queue(packet):
             self.sequence = sequence
             self.ammo_request_sent_at = now
+
+    def on_match_rune_request(self, message):
+        now = time.monotonic()
+        if not (self.transport.connected and self.state and now-self.received_at <= .2
+                and now-self.rune_request_sent_at >= 1.0):
+            return
+        sequence = self.sequence + 1
+        try:
+            packet = match_rune_activate_packet(self.state, sequence, self.robot_id, message.data)
+        except ProtocolError:
+            return
+        if self.transport.queue(packet):
+            self.sequence = sequence
+            self.rune_request_sent_at = now
 
     def on_command(self, message, *, operator_idle=False, navigation_frame=False):
         try:
@@ -222,7 +239,8 @@ class BridgeNode(Node):
         info.r = [1., 0., 0., 0., 1., 0., 0., 0., 1.]
         k = info.k
         info.p = [k[0], 0., k[2], 0., 0., k[4], k[5], 0., 0., 0., 1., 0.]
-        self.info_pub.publish(info)
+        if camera_bytes or not state.get('aim', {}).get('manual_assist'):
+            self.info_pub.publish(info)
         if camera_bytes:
             image = Image()
             stamp(image.header.stamp, camera['stamp_ns'])

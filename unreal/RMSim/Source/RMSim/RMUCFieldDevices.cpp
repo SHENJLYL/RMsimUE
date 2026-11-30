@@ -100,6 +100,7 @@ FRMUCFieldPoints ARMUCGameReferee::ObserveFieldPoints(const AVehicleRig& Vehicle
         Site.Fortress = Contact(ERMUCFieldZoneKind::Fortress);
         Site.CentralHighland = Contact(ERMUCFieldZoneKind::CentralHighland);
         Site.Vantage = Contact(ERMUCFieldZoneKind::Vantage);
+        Site.Assembly = bHasSurface && FieldZones.IsInAssemblyZone(Side, PositionM);
         if (!TraversalCard || !bHasSurface) continue;
         if (Contact(ERMUCFieldZoneKind::HighlandLower).value_or(false))
             RecordCard(Team == 0 ? Card::RedLower : Card::BlueLower);
@@ -110,8 +111,68 @@ FRMUCFieldPoints ARMUCGameReferee::ObserveFieldPoints(const AVehicleRig& Vehicle
             RecordCard(Card::Other);
     }
     if (TraversalCard)
-        *TraversalCard = bHasSurface && FieldZones.HasTraversalInterruption(PositionM) ? Card::Other : Observed;
+    {
+        if (bHasSurface)
+        {
+            if (const FRMUCFieldZone* TravZone = FieldZones.FindTraversalZoneAt(PositionM))
+            {
+                Card Classified = Card::Other;
+                const bool bRedZone = (TravZone->Side == ERMUCFieldZoneSide::Red);
+                if (TravZone->Id.EndsWith(TEXT("road_card_2")))
+                    Classified = bRedZone ? Card::RedRoadLower : Card::BlueRoadLower;
+                else if (TravZone->Id.EndsWith(TEXT("road_card_1")))
+                    Classified = bRedZone ? Card::RedRoadUpper : Card::BlueRoadUpper;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_1")))
+                    Classified = bRedZone ? Card::RedTunnel1A : Card::BlueTunnel1A;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_2")))
+                    Classified = bRedZone ? Card::RedTunnel1Mid : Card::BlueTunnel1Mid;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_3")))
+                    Classified = bRedZone ? Card::RedTunnel1B : Card::BlueTunnel1B;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_4")))
+                    Classified = bRedZone ? Card::RedTunnel2A : Card::BlueTunnel2A;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_5")))
+                    Classified = bRedZone ? Card::RedTunnel2Mid : Card::BlueTunnel2Mid;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_6")))
+                    Classified = bRedZone ? Card::RedTunnel2B : Card::BlueTunnel2B;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_7")))
+                    Classified = bRedZone ? Card::RedTunnel3A : Card::BlueTunnel3A;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_8")))
+                    Classified = bRedZone ? Card::RedTunnel3Mid : Card::BlueTunnel3Mid;
+                else if (TravZone->Id.EndsWith(TEXT("tunnel_card_9")))
+                    Classified = bRedZone ? Card::RedTunnel3B : Card::BlueTunnel3B;
+                RecordCard(Classified);
+            }
+        }
+        *TraversalCard = Observed;
+    }
     return Result;
+}
+
+int32 ARMUCGameReferee::GetVisualRuneMode(const AVehicleRig* Vehicle, bool& bRed, bool* bLampsBlanked) const
+{
+    if (bLampsBlanked) *bLampsBlanked = false;
+    const auto* Slot = FindSlot(Vehicle);
+    if (!Slot || !Slot->IsSentry() || Slot->State.Hp <= 0 || GameProgress != ERMUCGameProgress::Running)
+        return 0;
+    bRed = Slot->Team == FieldTeam::Red;
+    if (!Slot->PhysicalContacts[FRMUCFieldRules::Index(Slot->Team)].CentralHighland.value_or(false))
+        return 0;
+    const auto& Side = RuneRules.Get(bRed);
+    if (Side.State != FRMUCRuneRules::Phase::Activating && Side.State != FRMUCRuneRules::Phase::Failed)
+        return 0;
+    if (Side.RequesterRobot != 0 && Side.RequesterRobot != Slot->RobotNumber)
+    {
+        for (const FMatchRobotSlot& Mate : MatchRobots)
+        {
+            if (Mate.Team == Slot->Team && Mate.RobotNumber == Side.RequesterRobot &&
+                !Mate.bAiControlled && Mate.State.Hp > 0)
+            {
+                return 0;
+            }
+        }
+    }
+    if (bLampsBlanked) *bLampsBlanked = Side.State == FRMUCRuneRules::Phase::Failed || Side.Targets == 0;
+    return Side.bBig ? 2 : 1;
 }
 
 FString ARMUCGameReferee::RequestClientRune(AVehicleRig* Vehicle)
@@ -140,7 +201,7 @@ FString ARMUCGameReferee::StartRuneAttempt(bool bRed, int32 RobotNumber)
     if (GameProgress != ERMUCGameProgress::Running) return TEXT("match_not_running");
     if (!FieldVisuals.IsRuneReady()) return TEXT("assets_unavailable");
     if (RuneRules.Get(bRed).State != FRMUCRuneRules::Phase::Idle) return TEXT("already_active");
-    if (!RuneRules.Request(bRed)) return TEXT("no_attempts");
+    if (!RuneRules.Request(bRed, RobotNumber)) return TEXT("no_attempts");
     PushCombatBroadcast(bRed ? 1 : -1,
         FString::Printf(TEXT("%s #%d"), bRed ? TEXT("RED") : TEXT("BLUE"), RobotNumber),
         RuneRules.Get(bRed).bBig ? TEXT("LARGE RUNE REQUESTED") : TEXT("SMALL RUNE REQUESTED"),
@@ -170,9 +231,35 @@ TSharedRef<FJsonObject> ARMUCGameReferee::RuneClientState() const
 void ARMUCGameReferee::RequestOwnDartGate()
 {
     if (GameProgress != ERMUCGameProgress::Running) return;
+    const int32 Team = bFriendlyRed ? 0 : 1;
     FRMUCDartStation& Dart = bFriendlyRed ? RedDart : BlueDart;
+    auto& Flight = DartFlights[Team];
     if (!FieldVisuals.AreDartGatesReady()) return;
-    if (Dart.RequestOpen()) PushBannerEvent(TEXT("DART GATE OPENING"), 2.);
+
+    // If gate is already open (or opening) in Commander/Test mode, queue exactly +1 manual dart launch.
+    if (Dart.State() == ERMUCDartState::Open || Dart.State() == ERMUCDartState::Opening)
+    {
+        if (Dart.DartsRemaining() > 0 && Flight.PendingManualLaunches < Dart.DartsRemaining())
+        {
+            Flight.PendingManualLaunches = FMath::Min(Dart.DartsRemaining(), Flight.PendingManualLaunches + 1);
+            PushBannerEvent(FString::Printf(TEXT("飞镖单发发射指令已下达 (待发 %d)"), Flight.PendingManualLaunches), 1.6);
+        }
+        return;
+    }
+
+    if (bDartOnlyTestMode)
+    {
+        if (Dart.DartsRemaining() <= 0) Dart.RefillForTest();
+        Dart.ForceOpenForTest();
+        Flight.PendingManualLaunches = 1;
+        PushBannerEvent(TEXT("飞镖闸门开启 (测试模式 · 单发待发)"), 2.);
+        return;
+    }
+    if (Dart.RequestOpen())
+    {
+        Flight.PendingManualLaunches = 1;
+        PushBannerEvent(TEXT("飞镖闸门开启 (就绪后发射 1 发)"), 2.);
+    }
 }
 
 void ARMUCGameReferee::ToggleOwnDartTray()
@@ -192,13 +279,31 @@ void ARMUCGameReferee::CycleOwnDartTarget()
 {
     auto& Station = bFriendlyRed ? RedDart : BlueDart;
     constexpr int32 Count = int32(ERMUCDartTarget::LateMovingBase) + 1;
-    const auto Next = ERMUCDartTarget((int32(Station.Target()) + 1) % Count);
-    if (Station.SelectTarget(Next))
-        UE_LOG(LogRMSim, Display, TEXT("RMUC_DART_TARGET team=%s target=%s"),
-            bFriendlyRed ? TEXT("red") : TEXT("blue"), DartTargetName(Next));
+    const int32 Start = int32(Station.Target());
+    if (bDartOnlyTestMode)
+    {
+        const auto Next = ERMUCDartTarget((Start + 1) % Count);
+        if (Station.ForceSelectTargetForTest(Next))
+        {
+            UE_LOG(LogRMSim, Display, TEXT("RMUC_DART_TARGET team=%s target=%s test_mode=1"),
+                bFriendlyRed ? TEXT("red") : TEXT("blue"), DartTargetName(Next));
+            return;
+        }
+    }
+    for (int32 Step = 1; Step <= Count; ++Step)
+    {
+        const auto Next = ERMUCDartTarget((Start + Step) % Count);
+        if (Station.SelectTarget(Next))
+        {
+            UE_LOG(LogRMSim, Display, TEXT("RMUC_DART_TARGET team=%s target=%s"),
+                bFriendlyRed ? TEXT("red") : TEXT("blue"), DartTargetName(Next));
+            return;
+        }
+    }
+    PushBannerEvent(TEXT("闸门已锁定当前目标，待关闭后再切换"), 1.6);
 }
 
-bool ARMUCGameReferee::ConfirmDartDetector(bool bRed, ERMUCDartTarget Target)
+bool ARMUCGameReferee::ConfirmDartDetector(bool bRed, ERMUCDartTarget Target, bool bPhysicalArrival)
 {
     if (GameProgress != ERMUCGameProgress::Running) return false;
     const FieldTeam Sender = bRed ? FieldTeam::Red : FieldTeam::Blue;
@@ -208,7 +313,7 @@ bool ARMUCGameReferee::ConfirmDartDetector(bool bRed, ERMUCDartTarget Target)
     if (bOutpost ? Defending.OutpostHp <= 0 || Defending.OutpostOwner == Sender : Defending.BaseHp <= 0)
         return false;
     FRMUCDartStation& Station = bRed ? RedDart : BlueDart;
-    const FRMUCDartHitResult Hit = Station.SubmitConfirmedHit(Target);
+    const FRMUCDartHitResult Hit = Station.SubmitConfirmedHit(Target, bPhysicalArrival);
     if (!Hit.Accepted) return false;
     const int32 Sign = bRed ? 1 : -1;
     const TCHAR* Shooter = bRed ? TEXT("红方飞镖") : TEXT("蓝方飞镖");
@@ -249,9 +354,7 @@ bool ARMUCGameReferee::ConfirmDartDetector(bool bRed, ERMUCDartTarget Target)
         const int32 Share = TotalExperience / Infantry.Num();
         for (FMatchRobotSlot* Slot : Infantry)
         {
-            const int32 BeforeMax = Slot->MaxHp();
-            Slot->State.ExperienceTenths += Share;
-            Slot->State.Hp += Slot->MaxHp() - BeforeMax;
+            AwardInfantryExperience(*Slot, Share, false);
         }
     }
 
@@ -305,6 +408,7 @@ void ARMUCGameReferee::StepFieldDevices(double DeltaSeconds)
     StepDartRewardProbe();
     StepAmmoLedgerProbe();
     StepFieldBoundaryProbe();
+    StepEconomyTraversalProof();
     static const double TacticalHpAt = []()
     {
         double Seconds = -1.0;
@@ -413,9 +517,17 @@ void ARMUCGameReferee::StepFieldDevices(double DeltaSeconds)
         const bool Blank = Face.State == Phase::Failed ||
             (Face.State == Phase::Activating && Face.Targets == 0);
         return FRMUCRuneFaceVisualState{Face.Lit, Face.Targets, Face.Confirmed, Face.Groups,
-            Face.bBig, Blank, Face.State == Phase::Activated};
+            Face.bBig, Blank, Face.State == Phase::Activated, Face.State == Phase::Activating || Face.State == Phase::Failed};
     };
-    FieldVisuals.UpdateRune(RuneRules.AngleRad(), MatchElapsedSeconds, VisualState(Red), VisualState(Blue));
+#if WITH_DEV_AUTOMATION_TESTS
+    static const bool bRuneComparison = []()
+    {
+        FString Directory;
+        return FParse::Value(FCommandLine::Get(), TEXT("RefereeRuneLampComparison="), Directory) && !Directory.IsEmpty();
+    }();
+    if (!bRuneComparison)
+#endif
+        FieldVisuals.UpdateRune(RuneRules.AngleRad(), MatchElapsedSeconds, VisualState(Red), VisualState(Blue));
     FieldVisuals.UpdateOutposts(FieldRules.Get(FieldTeam::Red).OutpostRotor.AngleRadians,
         FieldRules.Get(FieldTeam::Blue).OutpostRotor.AngleRadians);
     const auto& RedPost = FieldRules.Get(FieldTeam::Red);
@@ -575,7 +687,45 @@ TSharedRef<FJsonObject> ARMUCGameReferee::FieldDeviceState(const FMatchRobotSlot
             TEXT("none"), TEXT("red_lower"), TEXT("red_upper"), TEXT("blue_lower"), TEXT("blue_upper"), TEXT("other")
         };
         const auto Card = bAlive ? Seat->HighlandTraversal.ObservedCard() : ERMUCHighlandCard::None;
-        State->SetStringField(TEXT("highland_traversal_card"), TraversalCardNames[static_cast<int32>(Card)]);
+        const int32 CardIdx = static_cast<int32>(Card);
+        const TCHAR* CardName = (CardIdx >= 0 && CardIdx < UE_ARRAY_COUNT(TraversalCardNames))
+            ? TraversalCardNames[CardIdx] : TEXT("terrain_card");
+        State->SetStringField(TEXT("highland_traversal_card"), CardName);
+        State->SetNumberField(TEXT("traversal_defence_pct"),
+            bAlive ? Seat->HighlandTraversal.EffectiveDefencePercent(MatchElapsedSeconds) : 0);
+        State->SetNumberField(TEXT("traversal_defence_remaining_s"),
+            bAlive ? Seat->HighlandTraversal.DefenceRemaining(MatchElapsedSeconds) : 0.0);
+        State->SetBoolField(TEXT("traversal_stacked_defence"),
+            bAlive && Seat->HighlandTraversal.HasStackedDefence(MatchElapsedSeconds));
+        State->SetNumberField(TEXT("traversal_cooling_multiplier"),
+            bAlive ? Seat->HighlandTraversal.EffectiveCoolingMultiplier(MatchElapsedSeconds) : 1.0);
+        State->SetNumberField(TEXT("traversal_cooling_remaining_s"),
+            bAlive ? Seat->HighlandTraversal.CoolingRemaining(MatchElapsedSeconds) : 0.0);
+        State->SetNumberField(TEXT("traversal_road_cooldown_s"),
+            bAlive ? Seat->HighlandTraversal.RoadCooldownRemaining(MatchElapsedSeconds) : 0.0);
+        State->SetBoolField(TEXT("assembly_card_occupied"), Contacts[Index].Assembly.value_or(false));
+
+        // RMUC 2027 Tech Core, Remote Heal & 42mm Ledger telemetry
+        const auto& TC = TechCoreRules.Get(Index);
+        State->SetNumberField(TEXT("tech_core_level"), TC.MaxCompletedLevel);
+        State->SetNumberField(TEXT("tech_core_coins_per_10s"), TC.CoinsPer10s);
+        State->SetNumberField(TEXT("tech_core_permanent_defence_pct"), TechCoreRules.PermanentDefencePercent(Index));
+        State->SetNumberField(TEXT("team_level_cap"), TechCoreRules.TeamLevelCap(Index));
+        State->SetNumberField(TEXT("heavy_level"), TechCoreRules.HeavyLevel(Index));
+        State->SetNumberField(TEXT("heavy_max_hp"), TechCoreRules.HeavyMaxHp(Index));
+        State->SetBoolField(TEXT("heavy_42mm_unlocked"), TechCoreRules.Is42mmUnlocked(Index, MatchElapsedSeconds,
+            bRed ? BlueAttackDamage : RedAttackDamage, Team42mmShotsFired[1 - Index]));
+        State->SetNumberField(TEXT("tech_core_active_difficulty"), TC.ActiveDifficulty);
+        State->SetNumberField(TEXT("tech_core_l4_remaining_s"), TechCoreRules.Level4RemainingSeconds(Index, MatchElapsedSeconds));
+        State->SetNumberField(TEXT("remote_heal_cost"), FRMUCSupplyRules::RemoteHealCost(MatchElapsedSeconds));
+        State->SetBoolField(TEXT("remote_heal_available"),
+            bAlive && Seat->State.OwnLogistics.CheckRemoteHeal(true, TeamGold[Index], MatchElapsedSeconds) == Purchase::Accepted);
+        State->SetBoolField(TEXT("remote_heal_pending"), bRunning && Seat && Seat->State.OwnLogistics.HasPendingRemoteHeal());
+        State->SetNumberField(TEXT("remote_heal_remaining_s"),
+            bRunning && Seat ? Seat->State.OwnLogistics.PendingRemoteHealRemaining(MatchElapsedSeconds) : 0.0);
+        State->SetNumberField(TEXT("ammo_42mm_purchased"), TeamPurchasedAmmo42mm[Index]);
+        State->SetNumberField(TEXT("ammo_42mm_allowance"), TeamAllowance42mm[Index]);
+        State->SetBoolField(TEXT("ammo_42mm_damage_masked"), Heavy42mmMasks[Index].IsMasked(MatchElapsedSeconds));
         State->SetBoolField(TEXT("can_heal_at_own_outpost"), bAlive && FieldZones.IsLoaded() &&
             Control.OutpostControl.Controller == Team && Control.OutpostControl.bFull &&
             Incoming.GainPointSuppressionRemaining(ERMUCDartTarget::Outpost) <= 0.);
@@ -605,8 +755,16 @@ TSharedRef<FJsonObject> ARMUCGameReferee::FieldDeviceState(const FMatchRobotSlot
         const auto& BlueContact = FieldPhysicalContacts[1][Index];
         State->SetBoolField(TEXT("outpost_card_red_occupied"), RedContact.Outpost.value_or(false));
         State->SetBoolField(TEXT("outpost_card_blue_occupied"), BlueContact.Outpost.value_or(false));
-        State->SetBoolField(TEXT("central_highland_card_red_occupied"), RedContact.CentralHighland.value_or(false));
-        State->SetBoolField(TEXT("central_highland_card_blue_occupied"), BlueContact.CentralHighland.value_or(false));
+        // Scope central highland card to the viewing robot on its own side so an AI teammate
+        // crossing the highland never falsely triggers Sentry #7's OwnRune request from afar.
+        const bool bRedHighlandOccupied = (bRed && Seat)
+            ? Seat->PhysicalContacts[Index].CentralHighland.value_or(false)
+            : RedContact.CentralHighland.value_or(false);
+        const bool bBlueHighlandOccupied = (!bRed && Seat)
+            ? Seat->PhysicalContacts[Index].CentralHighland.value_or(false)
+            : BlueContact.CentralHighland.value_or(false);
+        State->SetBoolField(TEXT("central_highland_card_red_occupied"), bRedHighlandOccupied);
+        State->SetBoolField(TEXT("central_highland_card_blue_occupied"), bBlueHighlandOccupied);
         State->SetNumberField(TEXT("enemy_fortress_activation_seconds"), Control.ArmorActivationSeconds);
         State->SetNumberField(TEXT("outpost_hp"), Control.OutpostHp);
         State->SetBoolField(TEXT("outpost_owner_red"), Control.OutpostOwner == FieldTeam::Red);
@@ -620,6 +778,22 @@ TSharedRef<FJsonObject> ARMUCGameReferee::FieldDeviceState(const FMatchRobotSlot
         State->SetBoolField(TEXT("outpost_rotor_parked"), Control.OutpostRotor.bParked);
         State->SetStringField(TEXT("rune_phase"), RuneStateName(Rune.State));
         State->SetNumberField(TEXT("rune_chances"), RuneRules.Available(bRed));
+        State->SetNumberField(TEXT("rune_requester"), Rune.RequesterRobot);
+        bool bManualTeammateRune = false;
+        if ((Rune.State == FRMUCRuneRules::Phase::Activating || Rune.State == FRMUCRuneRules::Phase::Failed) &&
+            Rune.RequesterRobot != 0 && Rune.RequesterRobot != 7)
+        {
+            for (const FMatchRobotSlot& Mate : MatchRobots)
+            {
+                if (Mate.Team == Team && Mate.RobotNumber == Rune.RequesterRobot &&
+                    !Mate.bAiControlled && Mate.State.Hp > 0)
+                {
+                    bManualTeammateRune = true;
+                    break;
+                }
+            }
+        }
+        State->SetBoolField(TEXT("rune_teammate_active"), bManualTeammateRune);
         State->SetNumberField(TEXT("rune_targets"), Rune.Targets);
         State->SetNumberField(TEXT("rune_groups"), Rune.Groups);
         const double EffectiveRuneSeconds = RuneRules.EffectiveBuffRemaining(bRed);

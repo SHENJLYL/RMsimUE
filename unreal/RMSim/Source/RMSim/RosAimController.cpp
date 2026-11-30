@@ -38,7 +38,7 @@ FVector2D URosAimController::WorldAngles() const
 
 void URosAimController::Stop(const FString& Reason)
 {
-    bLive=false;bFire=false;bPermit=false;Yaw.Mode=0;Pitch.Mode=0;
+    bLive=false;bFire=false;bPermit=false;bVirtualRuneTrajectory=false;Yaw.Mode=0;Pitch.Mode=0;
     YawVelocity=0;PitchVelocity=0;Status=Reason;
     if(bEnabled&&IsValid(Referee))Referee->SetRosFlywheels(Rig,false);
 }
@@ -56,6 +56,25 @@ void URosAimController::Reset(bool ResetPose)
 
 void URosAimController::SetOperatorBrake(bool Brake)
 {bOperatorBrake=Brake;if(Brake&&bEnabled)Stop(TEXT("operator_brake"));}
+
+void URosAimController::SetVirtualRuneDirection(const FVector& Direction, const FVector& NextDirection, double LookaheadSeconds)
+{
+    if (!bEnabled || bOperatorBrake || !Rig->IsMatchGimbalEnabled()) return;
+    const auto Orientation = Direction.Rotation();
+    Yaw = {};
+    Pitch = {};
+    Yaw.Mode = Pitch.Mode = 1;
+    Yaw.Target = -FMath::DegreesToRadians(Orientation.Yaw);
+    Pitch.Target = -FMath::DegreesToRadians(Orientation.Pitch);
+    bVirtualRuneTrajectory = LookaheadSeconds > 1.e-4 && NextDirection.SizeSquared() > 1.e-4;
+    VirtualRuneNextWorldDir = bVirtualRuneTrajectory ? NextDirection.GetSafeNormal() : FVector::ZeroVector;
+    VirtualRuneLookaheadS = bVirtualRuneTrajectory ? LookaheadSeconds : 0.;
+    bBodyFrame = bFire = bPermit = false;
+    bLive = true;
+    LastCommandWall = FPlatformTime::Seconds();
+    Deadline = LastCommandWall + .25;
+    Status = TEXT("virtual_rune_tracking");
+}
 
 bool URosAimController::Accept(const TSharedPtr<FJsonObject>& J,int64 Sequence,double SimTime)
 {
@@ -102,6 +121,7 @@ bool URosAimController::Accept(const TSharedPtr<FJsonObject>& J,int64 Sequence,d
         if(Yaw.Mode==1)Yaw.Target=FMath::UnwindRadians(Yaw.Target+Yaw.Rate*Age);
         if(Pitch.Mode==1)Pitch.Target=FMath::Clamp(Pitch.Target+Pitch.Rate*Age,PitchMin,PitchMax);
     }
+    bVirtualRuneTrajectory=false;
     bFire=Fire>0;bPermit=Permit>0;bLive=true;
     LastCommandWall=FPlatformTime::Seconds();Deadline=LastCommandWall+.2;AcceptedSeq=Sequence;Status=TEXT("active");return true;
 }
@@ -159,9 +179,10 @@ void URosAimController::Drive(double Seconds)
         // Rate-limit the servo target toward the requested direction, as in manual world aim.
         double TargetY, TargetP;
         Rig->GetGimbalTargets(TargetY,TargetP);
-        const double YawStep=Yaw.Mode?FMath::Clamp(FMath::FindDeltaAngleRadians(TargetY,DesiredY),
-            -YawRateLimit*Seconds,YawRateLimit*Seconds):0.;
-        const double PitchStep=Pitch.Mode?FMath::Clamp(DesiredP-TargetP,-PitchRateLimit*Seconds,PitchRateLimit*Seconds):0.;
+        const double YawErr = Yaw.Mode ? FMath::FindDeltaAngleRadians(TargetY, DesiredY) : 0.;
+        const double PitchErr = Pitch.Mode ? (DesiredP - TargetP) : 0.;
+        const double YawStep=Yaw.Mode?FMath::Clamp(YawErr,-YawRateLimit*Seconds,YawRateLimit*Seconds):0.;
+        const double PitchStep=Pitch.Mode?FMath::Clamp(PitchErr,-PitchRateLimit*Seconds,PitchRateLimit*Seconds):0.;
         double YawFeedforward=0.,PitchFeedforward=0.,ExpiresWall=0.;
         const double HorizontalSquared=LocalDirection.SizeSquared2D();
         if(!bBodyFrame&&Rig->GetDedicatedMujocoPeriod()>0.&&HorizontalSquared>1.e-4)
@@ -174,7 +195,22 @@ void URosAimController::Drive(double Seconds)
                 const FVector Rate=FVector::CrossProduct(LocalDirection,Omega);
                 YawFeedforward=Yaw.Mode?FMath::Clamp((LocalDirection.Y*Rate.X-LocalDirection.X*Rate.Y)/HorizontalSquared,
                     -YawRateLimit,YawRateLimit):0.;
-                PitchFeedforward=Pitch.Mode?FMath::Clamp(-Rate.Z/FMath::Sqrt(HorizontalSquared),-PitchRateLimit,PitchRateLimit):0.;
+                // Avoid extrapolating high-frequency chassis pitch into the hinge servo.
+                ExpiresWall=Deadline;
+            }
+            if(bVirtualRuneTrajectory&&VirtualRuneLookaheadS>1.e-4)
+            {
+                // Add analytical target angular-velocity feedforward from the rune predictor so
+                // the MuJoCo PD servo (tau = Kd/Kp = 0.10 s) tracks moving blades with near-zero lag.
+                const FVector LocalNext=BodyPose.InverseTransformVectorNoScale(VirtualRuneNextWorldDir);
+                const FRotator NextRot=LocalNext.Rotation();
+                const double NextY=-FMath::DegreesToRadians(NextRot.Yaw);
+                const double NextP=FMath::Clamp(-FMath::DegreesToRadians(NextRot.Pitch),PitchMin,PitchMax);
+                const double Blend=FMath::Clamp(1.-FMath::Max(FMath::Abs(YawErr),FMath::Abs(PitchErr))/0.25,0.,1.);
+                const double TargetYawRate=FMath::FindDeltaAngleRadians(DesiredY,NextY)/VirtualRuneLookaheadS;
+                const double TargetPitchRate=(NextP-DesiredP)/VirtualRuneLookaheadS;
+                YawFeedforward=FMath::Clamp(YawFeedforward+Blend*TargetYawRate,-YawRateLimit,YawRateLimit);
+                PitchFeedforward=FMath::Clamp(Blend*TargetPitchRate,-PitchRateLimit,PitchRateLimit);
                 ExpiresWall=Deadline;
             }
         }

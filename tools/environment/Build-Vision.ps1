@@ -49,18 +49,52 @@ $buildCmd = @(
     '--event-handlers', 'console_direct+'
 )
 
-$env:PIXI_CACHE_DIR = 'E:\simulator-cache\pixi'
-$env:PIXI_HOME = 'E:\simulator-cache\pixi-home'
+$cacheRoot = if ($env:RMSIM_CACHE_ROOT) {
+    $env:RMSIM_CACHE_ROOT
+} elseif (Test-Path -LiteralPath 'E:\simulator-cache' -PathType Container) {
+    'E:\simulator-cache'
+} else {
+    Join-Path $root 'artifacts\cache'
+}
+$pixiCache = Join-Path $cacheRoot 'pixi'
+$pixiHome = Join-Path $cacheRoot 'pixi-home'
+$tmpDir = Join-Path $cacheRoot 'tmp'
+$rosLogs = Join-Path $cacheRoot 'ros-logs'
+$colconHome = Join-Path $cacheRoot 'colcon-home'
+New-Item -ItemType Directory -Force -Path $pixiCache, $pixiHome, $tmpDir, $rosLogs, $colconHome | Out-Null
+
+$env:PIXI_CACHE_DIR = $pixiCache
+$env:PIXI_HOME = $pixiHome
 $env:PIXI_NO_CONFIG = '1'
-$env:TEMP = 'E:\simulator-cache\tmp'
-$env:TMP = $env:TEMP
+$env:TEMP = $tmpDir
+$env:TMP = $tmpDir
 $env:PYTHONNOUSERSITE = '1'
-$env:ROS_LOG_DIR = 'E:\simulator-cache\ros-logs'
-$env:COLCON_HOME = 'E:\simulator-cache\colcon-home'
+$env:ROS_LOG_DIR = $rosLogs
+$env:COLCON_HOME = $colconHome
+
+$pixiExe = $null
+if ($env:PIXI_EXE -and (Test-Path -LiteralPath $env:PIXI_EXE -PathType Leaf)) {
+    $pixiExe = $env:PIXI_EXE
+} else {
+    $cmd = Get-Command pixi -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $pixiExe = $cmd.Source
+    } else {
+        foreach ($cand in @(
+            (Join-Path $env:USERPROFILE '.pixi\bin\pixi.exe'),
+            'E:\simulator-tools\pixi\pixi.exe'
+        )) {
+            if (Test-Path -LiteralPath $cand -PathType Leaf) { $pixiExe = $cand; break }
+        }
+    }
+}
+if (-not $pixiExe) {
+    throw 'pixi executable not found. Install Pixi (https://pixi.sh) or set $env:PIXI_EXE.'
+}
 
 Push-Location $ws
 try {
-    & 'E:\simulator-tools\pixi\pixi.exe' run --manifest-path (Join-Path $PSScriptRoot 'pixi.toml') @buildCmd
+    & $pixiExe run --manifest-path (Join-Path $PSScriptRoot 'pixi.toml') @buildCmd
     $code = $LASTEXITCODE
 } finally {
     Pop-Location

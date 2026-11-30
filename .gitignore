@@ -159,21 +159,9 @@ rosbag2_*/
 !/assets/ui/armor_stickers/*.png
 !/assets/ui/rmuc2026/*.png
 
-# Local experiment data. Opt in only to release summaries and source notices.
-/artifacts/**
-!/artifacts/**/
-!/artifacts/**/release-summary.json
-!/artifacts/**/checkpoint-summary.json
-!/artifacts/**/SOURCE.md
-/artifacts/**/rosbag/
-/artifacts/**/publish-worktree/
-/artifacts/dependencies/
-/artifacts/repository/
-/artifacts/navigation/console-live/
-/artifacts/navigation/fast-26s-candidate/
-/artifacts/navigation/cross-field-turns-20261122/
-/artifacts/navigation/mpc-manifest-smoke-*/
-/artifacts/navigation/external-*/
+# All local artifacts, builds, releases, verification checkouts, logs & bags stay ignored.
+/artifacts/
+/tests/
 
 # Additional generated terrain/instance storage
 /assets/**/*.u16
@@ -286,6 +274,7 @@ rosbag2_*/
 !/third_party/notices/
 /third_party/notices/*
 !/third_party/notices/mujoco-4.0.1/
+!/third_party/notices/hwauto_buff2026/
 /artifacts/integration/mujoco-ue-20261120/**
 !/artifacts/integration/mujoco-ue-20261120/release-summary.json
 

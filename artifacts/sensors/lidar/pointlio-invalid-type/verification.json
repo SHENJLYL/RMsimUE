@@ -1,5 +1,0 @@
-{
-  "passed": true,
-  "process_exit": 2,
-  "scope": "wrong-type configuration exits before estimator initialization"
-}

@@ -183,6 +183,7 @@ bool FRMUCDartVisual::Spawn(AActor& Owner, bool bRed)
 
     TeamColor = RMUCArmorPresentation::TeamColor(bRed);
     TrailAttachmentX = TrailExitX;
+    ReplayNoseLocal = FVector(NoseTipX, 0., 0.);
     if (ImportedBody)
     {
         auto* Skin = AddMesh<UStaticMeshComponent>(*Display, *BodyRoot);
@@ -198,7 +199,9 @@ bool FRMUCDartVisual::Spawn(AActor& Owner, bool bRed)
             }
         }
         Skin->RegisterComponent();
-        TrailAttachmentX = ImportedBody->GetBoundingBox().Min.X;
+        const FBox DisplayBounds = ImportedBody->GetBoundingBox();
+        TrailAttachmentX = DisplayBounds.Min.X;
+        ReplayNoseLocal.X = DisplayBounds.Max.X;
         UE_LOG(LogTemp, Display, TEXT("RMUC_DART_DISPLAY_BODY team=%s asset=%s size_cm=%s nose_material=%s"),
             bRed ? TEXT("red") : TEXT("blue"), *ImportedBody->GetPathName(),
             *ImportedBody->GetBoundingBox().GetSize().ToCompactString(),
@@ -271,13 +274,32 @@ bool FRMUCDartVisual::Spawn(AActor& Owner, bool bRed)
     return true;
 }
 
-void FRMUCDartVisual::ShowAt(const FVector& Position, const FVector& Direction, double Now)
+bool FRMUCDartVisual::GetNoseReplayPose(FVector& Location, FRotator& Rotation) const
+{
+    const auto* Display = Body.Get();
+    if (!Display || !Display->IsVisible()) return false;
+    const FTransform& Pose = Display->GetComponentTransform();
+    // Keep the player camera just ahead of the visible shell to avoid clipping.
+    Location = Pose.TransformPosition(ReplayNoseLocal + FVector(1., 0., 0.));
+    Rotation = Pose.Rotator();
+    return true;
+}
+
+void FRMUCDartVisual::ShowStagedAt(const FTransform& Pose)
 {
     auto* BodyRoot = Body.Get();
-    if (!BodyRoot || Position.ContainsNaN() || Direction.IsNearlyZero() || Direction.ContainsNaN()) return;
-    const FQuat Rotation = Direction.Rotation().Quaternion();
-    BodyRoot->SetWorldLocationAndRotation(Position, Rotation);
+    if (!BodyRoot || Pose.ContainsNaN()) return;
+    BodyRoot->SetWorldLocationAndRotation(Pose.GetLocation(), Pose.GetRotation());
     if (!BodyRoot->IsVisible()) BodyRoot->SetVisibility(true, true);
+}
+
+void FRMUCDartVisual::ShowAt(const FVector& Position, const FVector& Direction, double Now, double BankDeg)
+{
+    if (!Body.IsValid() || Position.ContainsNaN() || Direction.IsNearlyZero() || Direction.ContainsNaN()) return;
+    FRotator BaseRot = Direction.Rotation();
+    BaseRot.Roll = FMath::Clamp(BankDeg, -45., 45.);
+    const FQuat Rotation = BaseRot.Quaternion();
+    ShowStagedAt(FTransform(Rotation, Position));
     auto* Wake = Trail.Get();
     if (!Wake) return;
     if (History.IsEmpty()) Wake->SetWorldLocation(Position);

@@ -1,0 +1,30 @@
+{
+  "schema": "rm_drive_profile_v1",
+  "backend": "swerve_contact_v1",
+  "units": "SI",
+  "calibrated": false,
+  "control": {
+    "MaxForwardSpeedMps": 4.2,
+    "MaxReverseSpeedMps": 4.2,
+    "MaxLateralSpeedMps": 4.2,
+    "LinearAccelerationMps2": 4.0,
+    "LinearDecelerationMps2": 5.0,
+    "BrakeDecelerationMps2": 6.5,
+    "ManualYawRateRadS": 1.5707963,
+    "GyroDefaultRadS": 5.0,
+    "GyroMinRadS": 0.1,
+    "GyroMaxRadS": 10.0,
+    "GyroStepRadS": 0.5,
+    "PrecisionSpeedMps": 0.35
+  },
+  "physics": {
+    "ChassisMassKg": 18.0,
+    "WheelMassKg": 0.9,
+    "SuspensionTravelCm": 6.0,
+    "SpringStiffnessNPerM": 1900.0,
+    "SpringDampingNsPerM": 260.0,
+    "WheelFriction": 1.0,
+    "MotorTorqueNm": 4.0,
+    "BrakeTorqueNm": 8.0
+  }
+}

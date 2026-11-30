@@ -5,7 +5,7 @@
 
 struct FRMUCPointContacts
 {
-    std::optional<bool> Supply, Base, Fortress, Outpost, CentralHighland, Vantage;
+    std::optional<bool> Supply, Base, Fortress, Outpost, CentralHighland, Vantage, Assembly;
 };
 
 using FRMUCFieldPoints = std::array<FRMUCPointContacts, 2>;
@@ -192,12 +192,33 @@ public:
     static constexpr int RemoteAmmoCost = 150;
     static constexpr int RemoteAmmoAmount = 100;
     static constexpr double RemoteAmmoDelaySeconds = 6.0;
+    static constexpr int PurchasedAmmo42mmLimit = 100;
+    static constexpr int LocalAmmo42mmCost = 10;
+    static constexpr int LocalAmmo42mmAmount = 1;
+    static constexpr int RemoteAmmo42mmCost = 150;
+    static constexpr int RemoteAmmo42mmAmount = 10;
+    static constexpr double RemoteAmmo42mmDelaySeconds = 6.0;
+    static constexpr double RemoteHealDelaySeconds = 6.0;
+    static constexpr double RemoteHealFraction = 0.60;
     enum class EPurchaseMode { Local, Remote };
     enum class EPurchase { Accepted, Unavailable, LimitReached, InsufficientGold };
 
     void MarkCombat(double Elapsed) { LastCombat = Elapsed; }
     bool IsOutOfCombat(double Elapsed) const { return Elapsed + TimeTolerance >= LastCombat + CombatTimeoutSeconds; }
     bool HasPendingRemoteAmmo() const { return !RemoteAmmoOrders.empty(); }
+    bool HasPendingRemoteAmmo42mm() const { return !RemoteAmmo42mmOrders.empty(); }
+    bool HasPendingRemoteHeal() const { return !RemoteHealOrders.empty(); }
+    double PendingRemoteHealRemaining(double Elapsed) const
+    {
+        return RemoteHealOrders.empty() ? 0.0 : std::max(0.0, RemoteHealOrders.front() - Elapsed);
+    }
+
+    // RMUC 2027 Table 5-7: 50 + ROUNDUP((420 - remain_sec) / 60 * 20)
+    static int RemoteHealCost(double ElapsedSeconds)
+    {
+        const double Clamped = std::clamp(ElapsedSeconds, 0.0, 420.0);
+        return 50 + static_cast<int>(std::ceil((Clamped * 20.0) / 60.0 - TimeTolerance));
+    }
 
     double HealPercent(double Elapsed, int OwnBaseHp, const FRMUCFieldPointEffects& Effects) const
     {
@@ -294,18 +315,113 @@ public:
         return Delivered;
     }
 
+    // RMUC 2027 §5.3.1 & Table 5-7: Remote Heal (+60% MaxHp after 6s, cancelled with NO refund on death)
+    EPurchase CheckRemoteHeal(bool bAlive, int Gold, double Elapsed) const
+    {
+        if (!bAlive || !IsOutOfCombat(Elapsed))
+        {
+            return EPurchase::Unavailable;
+        }
+        if (Gold < RemoteHealCost(Elapsed))
+        {
+            return EPurchase::InsufficientGold;
+        }
+        return EPurchase::Accepted;
+    }
+
+    EPurchase PurchaseRemoteHeal(bool bAlive, int& Gold, double Elapsed)
+    {
+        const auto Result = CheckRemoteHeal(bAlive, Gold, Elapsed);
+        if (Result != EPurchase::Accepted) return Result;
+        Gold -= RemoteHealCost(Elapsed);
+        RemoteHealOrders.push_back(Elapsed + RemoteHealDelaySeconds);
+        return Result;
+    }
+
+    int DeliverRemoteHeal(double Elapsed, bool bAlive, int MaxHp, int& Hp)
+    {
+        if (!bAlive || Hp <= 0)
+        {
+            // Death within 6s cancels all pending remote heal orders with NO gold refund.
+            RemoteHealOrders.clear();
+            return 0;
+        }
+        int TotalRestored = 0;
+        while (HasPendingRemoteHeal() && Elapsed + TimeTolerance >= RemoteHealOrders.front())
+        {
+            RemoteHealOrders.pop_front();
+            const int Before = Hp;
+            const int Gain = static_cast<int>(std::round(static_cast<double>(MaxHp) * RemoteHealFraction));
+            Hp = std::min(MaxHp, Hp + Gain);
+            TotalRestored += (Hp - Before);
+        }
+        return TotalRestored;
+    }
+
+    // RMUC 2027 §5.4.2 & Table 5-7: 42mm Ammo Ledger (10g/1 local, 150g/10 remote 6s, 100/team cap)
+    EPurchase CheckAmmo42mmPurchase(const FRMUCFieldPointEffects& Effects, bool bAlive, int Gold,
+        int TeamPurchasedAmmo42mm, EPurchaseMode Mode, double Elapsed) const
+    {
+        const bool bRemote = Mode == EPurchaseMode::Remote;
+        if (!bAlive || (bRemote ? !IsOutOfCombat(Elapsed) : !Effects.CanPurchaseAmmo()))
+        {
+            return EPurchase::Unavailable;
+        }
+        if (TeamPurchasedAmmo42mm + (bRemote ? RemoteAmmo42mmAmount : LocalAmmo42mmAmount) > PurchasedAmmo42mmLimit)
+        {
+            return EPurchase::LimitReached;
+        }
+        if (Gold < (bRemote ? RemoteAmmo42mmCost : LocalAmmo42mmCost))
+        {
+            return EPurchase::InsufficientGold;
+        }
+        return EPurchase::Accepted;
+    }
+
+    EPurchase PurchaseAmmo42mm(const FRMUCFieldPointEffects& Effects, bool bAlive, int& Gold,
+        int& TeamPurchasedAmmo42mm, int& Allowance42mm, EPurchaseMode Mode = EPurchaseMode::Local, double Elapsed = 0.0)
+    {
+        const auto Result = CheckAmmo42mmPurchase(Effects, bAlive, Gold, TeamPurchasedAmmo42mm, Mode, Elapsed);
+        if (Result != EPurchase::Accepted) return Result;
+        if (Mode == EPurchaseMode::Remote)
+        {
+            RemoteAmmo42mmOrders.push_back(Elapsed + RemoteAmmo42mmDelaySeconds);
+            Gold -= RemoteAmmo42mmCost;
+            TeamPurchasedAmmo42mm += RemoteAmmo42mmAmount;
+        }
+        else
+        {
+            Gold -= LocalAmmo42mmCost;
+            TeamPurchasedAmmo42mm += LocalAmmo42mmAmount;
+            Allowance42mm += LocalAmmo42mmAmount;
+        }
+        return Result;
+    }
+
+    int DeliverRemoteAmmo42mm(double Elapsed, int& Allowance42mm)
+    {
+        int Delivered = 0;
+        while (HasPendingRemoteAmmo42mm() && Elapsed + TimeTolerance >= RemoteAmmo42mmOrders.front())
+        {
+            RemoteAmmo42mmOrders.pop_front();
+            Delivered += RemoteAmmo42mmAmount;
+        }
+        Allowance42mm += Delivered;
+        return Delivered;
+    }
+
     int FortressReserve(const FRMUCFieldPointEffects& Effects) const
     {
         return std::max(0, Effects.FortressReserveCapacity - FortressAmmoSpent);
     }
 
-    bool ConsumeFortressRound(const FRMUCFieldPointEffects& Effects)
+    bool ConsumeFortressRound(const FRMUCFieldPointEffects& Effects, int Cost = 1)
     {
-        if (FortressReserve(Effects) == 0)
+        if (Cost <= 0 || FortressReserve(Effects) < Cost)
         {
             return false;
         }
-        ++FortressAmmoSpent;
+        FortressAmmoSpent += Cost;
         return true;
     }
 
@@ -317,6 +433,8 @@ private:
     int ClaimedFreeAmmoMinutes = 0;
     int FortressAmmoSpent = 0;
     std::deque<double> RemoteAmmoOrders;
+    std::deque<double> RemoteAmmo42mmOrders;
+    std::deque<double> RemoteHealOrders;
 
     double EnhancedHealingAfter() const { return std::max(240.0, LastCombat + CombatTimeoutSeconds); }
 
@@ -324,4 +442,85 @@ private:
     {
         return FRMUCFieldRules::LogisticsFactor(OwnBaseHp) * (Effects.bSupply ? 1.0 : (Effects.bFullOutpost ? 0.5 : 0.0));
     }
+};
+
+// RMUC 2027 V1.0.0 §5.4.2 & §5.1.1:
+// 42mm projectile damage masking on enemy robots, Outpost, and Base.
+class FRMUC42mmDamageMask
+{
+public:
+    static constexpr double TimeTolerance = 1e-9;
+    static constexpr double DeadOfflineGraceSeconds = 3.0;
+    static constexpr double IdleNoFireMaskSeconds = 4.0;
+    static constexpr double MaxAllowedPacketLossRate = 0.05;
+
+    void Reset() { *this = {}; }
+
+    void Step(double Elapsed, bool bHeavyAlive, bool bHeavyOnline, int Allowance42mm, double PacketLossRate = 0.0)
+    {
+        LastPacketLossRate = PacketLossRate;
+        if (PacketLossRate + TimeTolerance >= MaxAllowedPacketLossRate)
+        {
+            bHardMasked = true;
+        }
+        if (!bHeavyAlive || !bHeavyOnline)
+        {
+            if (DeadOrOfflineSince < 0.0) DeadOrOfflineSince = Elapsed;
+            if (Elapsed - DeadOrOfflineSince + TimeTolerance >= DeadOfflineGraceSeconds)
+            {
+                bHardMasked = true;
+            }
+        }
+        else
+        {
+            DeadOrOfflineSince = -1.0;
+            PostDeathShots = 0;
+            // Clears when Heavy is alive, online, allowance > 0, and comm packet loss < 5%
+            if (Allowance42mm > 0 && PacketLossRate + TimeTolerance < MaxAllowedPacketLossRate)
+            {
+                bHardMasked = false;
+            }
+        }
+    }
+
+    // Call whenever a 42mm shot is fired by this team's Heavy robot.
+    void RecordShot(double Elapsed, bool bHeavyAlive, int AllowanceBeforeShot)
+    {
+        LastShotAt = Elapsed;
+        bHasFiredAtLeastOnce = true;
+        if (AllowanceBeforeShot <= 0)
+        {
+            bHardMasked = true; // Over-fire at 0 allowance
+        }
+        if (!bHeavyAlive)
+        {
+            ++PostDeathShots;
+            if (PostDeathShots >= 3)
+            {
+                bHardMasked = true; // 3rd 42mm shot after death
+            }
+        }
+    }
+
+    // Optional §5.1.1 / §5.4.2 4s continuous idle check (true when armed & >= 4s since last 42mm fire).
+    bool IsIdleMasked(double Elapsed) const
+    {
+        return bHasFiredAtLeastOnce && (Elapsed - LastShotAt + TimeTolerance >= IdleNoFireMaskSeconds);
+    }
+
+    bool IsMasked(double Elapsed, bool bIncludeIdleCheck = false) const
+    {
+        return bHardMasked || (bIncludeIdleCheck && IsIdleMasked(Elapsed));
+    }
+
+    bool IsHardMasked() const { return bHardMasked; }
+    int GetPostDeathShots() const { return PostDeathShots; }
+
+private:
+    bool bHardMasked = false;
+    bool bHasFiredAtLeastOnce = false;
+    double DeadOrOfflineSince = -1.0;
+    double LastShotAt = -10.0;
+    double LastPacketLossRate = 0.0;
+    int PostDeathShots = 0;
 };

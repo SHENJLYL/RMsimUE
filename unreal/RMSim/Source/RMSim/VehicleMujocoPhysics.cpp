@@ -662,6 +662,7 @@ void AVehicleRig::ResetMujocoPose(const FTransform& Pose)
     DriveFilteredYaw=0;DriveSpeedAcceleration=0;DriveDirectionRate=0;MujocoYawTarget=MujocoPitchTarget=MujocoYawTargetRate=MujocoPitchTargetRate=0;
     DedicatedGimbalExpiry=0;
     DedicatedControlSeconds=0;
+    MujocoDynamics->SetWorldGimbalStabilization(false, FVector::ForwardVector);
     for(auto& W:ContactWheels){W.SteeringTargetRad=0;W.SteeringMeasuredRad=0;W.WheelIntegralBiasRadS=0;W.PreviousWheelTargetRadS=0;}
     SyncMujocoPose();SetContactDrive(0,0,true);ExternalDriveDeadline=0;
     if(DedicatedMujocoPeriod>0&&!MujocoDynamics->IsDedicated()&&!StartDedicatedMujoco(DedicatedMujocoPeriod,Error))

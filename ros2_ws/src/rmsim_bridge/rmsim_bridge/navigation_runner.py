@@ -175,6 +175,8 @@ class NavigationRunner(Node):
             self.create_subscription(OccupancyGrid,self.map_metadata['localization_map_binding']['target_topic'],
                                      lambda message:self.observe_map('localization',message),qos)
         self.create_timer(.1,self.poll,clock=Clock(clock_type=ClockType.STEADY_TIME))
+        if self.drive_identity:
+            self.create_timer(.05,self.update_operator_idle,clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def velocity_adapter_ready(self):
         return bool(self.motion_released and self.drive_identity and self.nav_started and self.state
@@ -228,10 +230,12 @@ class NavigationRunner(Node):
         requested=drive.get('operator_gyro_setpoint_rad_s',0.)
         if self.native_match_behavior:
             sample=self.behavior_spin_seen
-            if not sample or wall-sample[1]>.3 or sample[0]<=0.:
+            if not sample or wall-sample[1]>.6 or sample[0]<=0.:
                 requested=0.
+            else:
+                requested=float(sample[0])
         ready=(self.phase=='running' and self.velocity_adapter_ready()
-               and wall-self.received<=.25 and not active)
+               and wall-self.received<=.50 and not active)
         self.idle_spin_block='navigation_active' if active else ''
         self.idle_spin_blocked_cell=None
         # Keep stationary gyro spinning up to GyroMaxRadS (12 rad/s) in match autonomy
@@ -306,7 +310,12 @@ class NavigationRunner(Node):
         target.header.stamp=self.get_clock().now().to_msg()
         target.twist.linear.x=ratio*message.linear.x
         target.twist.linear.y=ratio*message.linear.y
-        target.twist.angular.z=message.angular.z
+        wz=message.angular.z
+        if self.native_match_behavior:
+            sample=self.behavior_spin_seen
+            if sample and time.monotonic()-sample[1]<=.6 and sample[0]>0.:
+                wz=float(sample[0])
+        target.twist.angular.z=wz
         self.body_input_ns=now
         self.body_output_ns=now
         self.body_stop_ns=None

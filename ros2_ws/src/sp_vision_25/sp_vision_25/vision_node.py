@@ -568,9 +568,9 @@ class SpVisionSimNode(Node):
             self._release()
         self.sim_match = bool(
             d.get("state_fresh")
-            and d.get("drive", {}).get("match_autonomy")
-            and aim.get("enabled")
-            and "match_fire" in aim
+            and (aim.get("manual_assist") or (
+                d.get("drive", {}).get("match_autonomy") and aim.get("enabled") and "match_fire" in aim
+            ))
         )
         if self.sim_match and "stamp_ns" in aim:
             cur_y = float(aim["world_yaw_rad"])

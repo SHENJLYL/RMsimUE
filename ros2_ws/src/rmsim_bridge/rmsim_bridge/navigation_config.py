@@ -1,5 +1,5 @@
 """Adapt pinned sentry parameters at the simulator's frame/unit/map boundary."""
-import copy,json
+import copy,json,math
 from pathlib import Path
 import yaml
 from .protocol import identifier
@@ -91,6 +91,16 @@ def prepare(reference,map_yaml,robot,initial_pose,control_profile='legacy',contr
         layer=params['intensity_voxel_layer']
         for name in layer['observation_sources'].split():
             layer[name]['topic']='/'+name;layer[name]['sensor_frame']=robot+'/lidar_link'
+    if drive_identity and control_profile == 'simulation':
+        # Recovery can translate while the operator gyro spins. Derive the
+        # full rotation envelope from the same padded Nav2 chassis footprint.
+        local = cfg['local_costmap']['local_costmap']['ros__parameters']
+        padding = local['footprint_padding']
+        radius = max(math.hypot(abs(x)+padding, abs(y)+padding)
+                     for x,y in json.loads(local['footprint']))
+        get('behavior_server')['backup'] = {
+            'plugin':'pb_nav2_behaviors/BackUpFreeSpace', 'footprint_radius':radius,
+        }
     metadata=json.loads((map_yaml.parent/'metadata.json').read_text(encoding='utf-8-sig'))
     ground = metadata.get('surveyed_ground')
     clearances = metadata.get('navigation_clearance')

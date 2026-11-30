@@ -153,8 +153,8 @@ void URosImuComponent::Advance(double Time,bool Collect,double EpochSolverTime)
 
 int32 URosImuComponent::PendingSamplesPerChannel() const
 {
-    // The existing wire contract caps the combined IMU batch at 128.
-    return Rig&&Rig->GetDedicatedMujocoPeriod()>0?128/FMath::Max(1,Channels.Num()):32;
+    // Cap per-packet IMU batch well inside the 64 KB state JSON wire limit (protocol max 128).
+    return Rig&&Rig->GetDedicatedMujocoPeriod()>0?80/FMath::Max(1,Channels.Num()):32;
 }
 
 void URosImuComponent::PublishSample(FChannel& C,double Time,double IntegrationDt,FVector Accel,FVector Gyro,bool Collect,int64 SampleIndex)

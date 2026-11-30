@@ -190,11 +190,11 @@ bool AImportLabGameMode::ConfigureMatchSeats(FString& Error)
             }
             const auto Seat = (*Seats)[SeatIdx]->AsObject();
             FString VehicleId, Control;
-            if (!Seat->TryGetStringField(TEXT("vehicle_id"), VehicleId) || VehicleId != TEXT("aim_sentry") ||
+            if (!Seat->TryGetStringField(TEXT("vehicle_id"), VehicleId) || VehicleId.IsEmpty() ||
                 !Seat->TryGetStringField(TEXT("control"), Control) ||
                 (Control != TEXT("manual") && Control != TEXT("sentry_ws") && Control != TEXT("ai")))
             {
-                Error = TEXT("Unsupported RMUC seat: vehicles must use aim_sentry and manual, sentry_ws, or ai control");
+                Error = TEXT("Unsupported RMUC seat: vehicles must declare a non-empty vehicle_id and manual, sentry_ws, or ai control");
                 return false;
             }
             int32 RobotNum = 7;
@@ -227,6 +227,8 @@ bool AImportLabGameMode::ConfigureMatchSeats(FString& Error)
 
             FMatchSeatSpec Spec;
             Spec.Team = Team;
+            Spec.VehicleId = VehicleId;
+            Seat->TryGetStringField(TEXT("mesh_rig_file"), Spec.MeshRigFile);
             Spec.RobotNumber = RobotNum;
             Spec.Control = Control;
             if (RobotNum == 3) Spec.ArmorSticker = RMUCArmorPresentation::Infantry3StickerTag;
@@ -312,11 +314,18 @@ AVehicleRig* AImportLabGameMode::SpawnMatchSeatVehicle(const FMatchSeatSpec& Sea
         Error = FString::Printf(TEXT("Could not create match vehicle %s #%d"), *Seat.Team, Seat.RobotNumber);
         return nullptr;
     }
-    if (!Vehicle->LoadMeshRig(ContactRigFile, Error)) { Vehicle->Destroy(); return nullptr; }
+    FString SeatRigFile = ContactRigFile;
+    if (!Seat.MeshRigFile.IsEmpty())
+    {
+        SeatRigFile = FPaths::IsRelative(Seat.MeshRigFile)
+            ? FPaths::ConvertRelativePathToFull(FPaths::Combine(FPaths::ProjectDir(), TEXT("../.."), Seat.MeshRigFile))
+            : Seat.MeshRigFile;
+    }
+    if (!Vehicle->LoadMeshRig(SeatRigFile, Error)) { Vehicle->Destroy(); return nullptr; }
     const FVector Position = RosCoordinates::Position(TargetSpawn->GroundMetres) +
         FVector(0., 0., 2. - Vehicle->GetLocalCollisionBounds().Min.Z);
     Vehicle->SetActorLocationAndRotation(Position, RosCoordinates::Rotation(FVector(0, 0, TargetSpawn->YawRadians)));
-    if (!Vehicle->SnapToTerrain(Error) || !Vehicle->AttachSharedMujoco(*Rig, ContactRigFile, Error))
+    if (!Vehicle->SnapToTerrain(Error) || !Vehicle->AttachSharedMujoco(*Rig, SeatRigFile, Error))
     {
         Vehicle->Destroy();
         return nullptr;
@@ -334,7 +343,12 @@ AVehicleRig* AImportLabGameMode::SpawnMatchSeatVehicle(const FMatchSeatSpec& Sea
         Camera.Value->TextureTarget = nullptr;
         Camera.Value->SetComponentTickEnabled(false);
     }
-    URMUCPhysicalAudio::AttachTo(Vehicle);
+    // Only attach spatial mechanical audio to human-piloted seats so autonomous sentries
+    // (sentry_ws / ai) never leak motor, flywheel, or impact noise into a human operator seat.
+    if (Seat.Control == TEXT("manual"))
+    {
+        URMUCPhysicalAudio::AttachTo(Vehicle);
+    }
     return Vehicle;
 }
 
@@ -590,12 +604,22 @@ bool AImportLabGameMode::CreateStage()
     if (bPhysicalMatch && (StageMap.Id != TEXT("rmuc2027") || Spawn->Team != MatchPrimaryTeam || Rig->IsCanonicalRig()))
     { Abort(TEXT("Selected map, spawn or rig does not match the pilot team's AIM S7 roster seat")); return false; }
     SelectedSpawn = *Spawn;
+#if WITH_DEV_AUTOMATION_TESTS
+    if (bPhysicalMatch && FParse::Param(FCommandLine::Get(), TEXT("VisualRuneStationaryProbe")))
+    {
+        // Only the initial station is a fixture. The normal terrain snap, solver and gun joints still run.
+        const double Sign = SelectedSpawn.Team == TEXT("red") ? 1. : -1.;
+        const bool bFacing = FParse::Param(FCommandLine::Get(), TEXT("VisualRuneFacingProbe"));
+        SelectedSpawn.GroundMetres = FVector((bFacing ? 2.65 : 3.2) * Sign, -(bFacing ? 2.65 : 1.5) * Sign, .3);
+        SelectedSpawn.YawRadians = FMath::Atan2(-SelectedSpawn.GroundMetres.Y, -SelectedSpawn.GroundMetres.X);
+    }
+#endif
     if (!StageMap.SpawnGeometry(GetWorld(), MapBoxes, MapError)) { Abort(MapError); return false; }
     if (StageMap.bMeshTerrain && !FArenaShell::Spawn(GetWorld(),StageMap,MapBoxes,MapError)) { Abort(MapError); return false; }
     ProbeObstacle = MapBoxes.FindRef(TEXT("obstacle_") + StageMap.InspectionObstacleId);
     const FBox LocalBounds = Rig->GetLocalCollisionBounds();
-    Rig->SetActorLocationAndRotation(RosCoordinates::Position(Spawn->GroundMetres) + FVector(0,0,2.0-LocalBounds.Min.Z),
-        RosCoordinates::Rotation(FVector(0,0,Spawn->YawRadians)));
+    Rig->SetActorLocationAndRotation(RosCoordinates::Position(SelectedSpawn.GroundMetres) + FVector(0,0,2.0-LocalBounds.Min.Z),
+        RosCoordinates::Rotation(FVector(0,0,SelectedSpawn.YawRadians)));
     if (StageMap.bSavedScene && StageMap.Id == TEXT("wt_vlaanderen"))
     {
         GeneratedCollision = NewObject<UWTGeneratedCollisionComponent>(this);
@@ -1055,10 +1079,23 @@ void AImportLabGameMode::Tick(float DeltaSeconds)
             if(!Rig->InitializeContactPhysics(ContactRigFile,PhysicsError)){Abort(PhysicsError);return;}
             ContactStart=Rig->GetActorTransform();
             ContactSpawn=ContactStart;
-            GyroSpeedRadS=Rig->GetDriveParameter(TEXT("GyroDefaultRadS"));
+            GyroSpeedRadS=FMath::Min(Rig->GetDriveParameter(TEXT("GyroDefaultRadS")), 4.0);
         }
-        if (StageMap.Id == TEXT("rmuc2027") && !bProbeActive && !bControlProbeActive)
-            URMUCPhysicalAudio::AttachTo(Rig);
+        {
+            const bool bAudioTest = FParse::Param(FCommandLine::Get(), TEXT("RefereePhysicalAudioSelfTest")) ||
+                FParse::Param(FCommandLine::Get(), TEXT("RefereePhysicalAudioTrace"));
+            FString CmdSeatArg;
+            const bool bCmdOrDartMode = FParse::Param(FCommandLine::Get(), TEXT("DartOnlyTest")) ||
+                (FParse::Value(FCommandLine::Get(), TEXT("CommanderSeat="), CmdSeatArg) && !CmdSeatArg.IsEmpty());
+            const bool bPrimaryManualVehicle = !bCmdOrDartMode &&
+                (!bPhysicalMatch || (MatchSeats.IsValidIndex(MatchPrimarySeatIndex) &&
+                    MatchSeats[MatchPrimarySeatIndex].Control == TEXT("manual")));
+            if (StageMap.Id == TEXT("rmuc2027") && !bProbeActive && !bControlProbeActive &&
+                (bAudioTest || bPrimaryManualVehicle))
+            {
+                URMUCPhysicalAudio::AttachTo(Rig);
+            }
+        }
         TMap<FString, AVehicleRig*> MatchRosVehicles;
         if(bTrainingMode)
         {
@@ -1107,6 +1144,25 @@ void AImportLabGameMode::Tick(float DeltaSeconds)
             }
             Referee=GetWorld()->SpawnActor<ARMUCGameReferee>();
             if(!Referee||!Referee->Initialize(Rig,ContactRigFile,StageMap.SourceFile,SelectedSpawn.Team,MapBoxes,RefError,Opponent,PrimaryRobotNum,ExtraSpawns,bPrimaryAiControlled)){Abort(RefError);return;}
+            bDartOnlyTestMode = FParse::Param(FCommandLine::Get(), TEXT("DartOnlyTest"));
+            if (FParse::Value(FCommandLine::Get(), TEXT("CommanderSeat="), CommanderTeam) && !CommanderTeam.IsEmpty())
+            {
+                bCommanderSeatMode = true;
+                CommanderTeam = CommanderTeam.ToLower();
+            }
+            if (bDartOnlyTestMode)
+            {
+                Referee->SetDartOnlyTestMode(true);
+                CommanderCamMode = ECommanderCamMode::TopDown;
+                ActiveCommanderCamLabel = TEXT("棚内全局俯视");
+                if (Rig) Rig->SetActorHiddenInGame(true);
+            }
+            else if (bCommanderSeatMode)
+            {
+                Referee->SetCommanderSeatActive(true, CommanderTeam != TEXT("blue"));
+                CommanderCamMode = ECommanderCamMode::TopDown;
+                ActiveCommanderCamLabel = TEXT("TOP-DOWN OVERVIEW");
+            }
         }
         const bool bGpuLidar = FParse::Param(FCommandLine::Get(),TEXT("GpuLidar"));
         const bool bCpuLidar = FParse::Param(FCommandLine::Get(),TEXT("CpuLidar"));
@@ -1205,6 +1261,30 @@ void AImportLabGameMode::Tick(float DeltaSeconds)
                 RosBridges.Add(RosBridge);
             }
         }
+        int32 ManualAimPort = 0;
+        if (bPhysicalMatch && !bCommanderSeatMode && !bDartOnlyTestMode &&
+            MatchSeats.IsValidIndex(MatchPrimarySeatIndex) &&
+            MatchSeats[MatchPrimarySeatIndex].Control == TEXT("manual") &&
+            FParse::Value(FCommandLine::Get(), TEXT("ManualAimPort="), ManualAimPort))
+        {
+            FRosBridgeOptions Options;
+            Options.PortOverride = ManualAimPort;
+            Options.bManualAim = true;
+            Options.bAllowImu = false;
+            Options.bAllowLidar = false;
+            ManualAimBridge = NewObject<URosBridgeComponent>(this);
+            AddInstanceComponent(ManualAimBridge);
+            ManualAimBridge->RegisterComponent();
+            FString Error;
+            if (!ManualAimBridge->Initialize(Rig, GetAimCapture(), nullptr, false, Options, Error))
+            {
+                Abort(Error);
+                return;
+            }
+            ManualAimBridge->SetReferee(Referee);
+            ManualAimBridge->SetMapIdentity(StageMap.Id,StageMap.SourceFile,StageMap.bMeshTerrain,StageMap.bSavedScene);
+            RosBridges.Add(ManualAimBridge);
+        }
         if(bGpuLidar)
         {
             GpuLidar=MakeShared<FGpuLidarScene>();
@@ -1212,9 +1292,16 @@ void AImportLabGameMode::Tick(float DeltaSeconds)
             Rig->GetDedicatedLidarColliderIndices(Indices);
             FString SceneError;
             if(!GpuLidar->Initialize(*GetWorld(),Indices,SceneError)){Abort(SceneError);return;}
+            int32 BoundGpuLidarCount = 0;
             for(auto* Bridge:RosBridges)
+            {
+                if(Bridge==ManualAimBridge)continue;
                 if(!Bridge->GetLidar()||!Bridge->GetLidar()->SetGpuScene(*GpuLidar))
                 {Abort(TEXT("GpuLidar requires an articulated Mid-360 profile on each enabled bridge"));return;}
+                ++BoundGpuLidarCount;
+            }
+            if(BoundGpuLidarCount==0)
+            {Abort(TEXT("GpuLidar requires an articulated Mid-360 profile on each enabled bridge"));return;}
         }
         if(UsesDedicatedMujoco())
         {
@@ -1411,6 +1498,87 @@ void AImportLabGameMode::UpdatePlayerView(APlayerController* PC)
         if (PC->GetViewTarget() != Overview) PC->SetViewTarget(Overview);
         return;
     }
+    if ((bCommanderSeatMode || bDartOnlyTestMode) && Referee)
+    {
+        FRMUCDartOnboardFeedState OnboardFeed;
+        if (Referee->GetActiveOnboardDartFeed(Referee->IsFriendlyRed(), OnboardFeed))
+        {
+            ChaseCamera->SetActorLocationAndRotation(OnboardFeed.CameraLocation, OnboardFeed.CameraRotation);
+            ChaseCamera->GetCameraComponent()->SetFieldOfView(OnboardFeed.bFlying ? 64.0f : 58.0f);
+            ActiveCommanderCamLabel = OnboardFeed.bSignalLost
+                ? TEXT("飞镖机载视角 [信号断联]")
+                : (!OnboardFeed.bFlying
+                    ? TEXT("飞镖发射架视角 [闸门开启/装填]")
+                    : (OnboardFeed.bGreenLightDetected ? TEXT("飞镖机载视角 [525nm 绿灯锁定]") : TEXT("飞镖机载视角 [525nm 搜寻]")));
+            Referee->SetCommanderCameraLabel(ActiveCommanderCamLabel);
+            if (PC->GetViewTarget() != ChaseCamera) PC->SetViewTarget(ChaseCamera);
+            return;
+        }
+        if (CommanderCamMode == ECommanderCamMode::TopDown)
+        {
+            // Keep top-down overview strictly INSIDE the arena canopy both horizontally and vertically.
+            CommanderOverviewPosCm.X = FMath::Clamp(CommanderOverviewPosCm.X, -1220., 1220.);
+            CommanderOverviewPosCm.Y = FMath::Clamp(CommanderOverviewPosCm.Y, -680., 680.);
+            double MaxCanopyZ = 860.0;
+            FHitResult CeilingHit;
+            FCollisionQueryParams RoofQ(SCENE_QUERY_STAT(RMSimCommanderRoof), false, Rig);
+            const FVector TraceStart(CommanderOverviewPosCm.X, CommanderOverviewPosCm.Y, 350.0);
+            const FVector TraceEnd(CommanderOverviewPosCm.X, CommanderOverviewPosCm.Y, 1500.0);
+            if (GetWorld()->LineTraceSingleByChannel(CeilingHit, TraceStart, TraceEnd, ECC_Visibility, RoofQ))
+            {
+                MaxCanopyZ = FMath::Clamp(CeilingHit.ImpactPoint.Z - 85.0, 420.0, 860.0);
+            }
+            CommanderOverviewPosCm.Z = FMath::Clamp(CommanderOverviewPosCm.Z, 380.0, MaxCanopyZ);
+            const FRotator TopLook(-78.0, CommanderOverviewYawDeg, 0.0);
+            ChaseCamera->SetActorLocationAndRotation(CommanderOverviewPosCm, TopLook);
+            ChaseCamera->GetCameraComponent()->SetFieldOfView(66.0f);
+            ActiveCommanderCamLabel = TEXT("棚内全局俯视");
+        }
+        else if (CommanderCamMode == ECommanderCamMode::RadarStand)
+        {
+            const bool bCmdRed = Referee->IsFriendlyRed();
+            const FVector StandLoc = ARMUCGameReferee::GetRadarStandLocationCm(bCmdRed);
+            const FRotator BaseRot = ARMUCGameReferee::GetRadarStandRotation(bCmdRed);
+            const FRotator LookRot(
+                FMath::Clamp(BaseRot.Pitch + CommanderRadarPitchOffsetDeg, -48.0, 8.0),
+                FMath::UnwindDegrees(BaseRot.Yaw + FMath::Clamp(CommanderRadarYawOffsetDeg, -55.0, 55.0)),
+                0.0);
+            ChaseCamera->SetActorLocationAndRotation(StandLoc, LookRot);
+            ChaseCamera->GetCameraComponent()->SetFieldOfView(FMath::Clamp(CommanderRadarFovDeg, 32.0f, 78.0f));
+            ActiveCommanderCamLabel = FString::Printf(TEXT("%s 雷达高台视角 [游戏化视线扫描]"),
+                bCmdRed ? TEXT("红方") : TEXT("蓝方"));
+        }
+        else if (CommanderCamMode == ECommanderCamMode::VehicleSpectate)
+        {
+            // Commander may ONLY spectate friendly-team vehicles (#7 Sentry + #3/#4 Infantry).
+            TArray<AVehicleRig*> FriendlyVehicles;
+            TArray<int32> FriendlyNumbers;
+            Referee->GetFriendlyRobots(FriendlyVehicles, FriendlyNumbers);
+            const int32 ValidIdx = FriendlyVehicles.IsValidIndex(CommanderSpectateIndex) ? CommanderSpectateIndex : 0;
+            AVehicleRig* TargetVeh = FriendlyVehicles.IsValidIndex(ValidIdx) ? FriendlyVehicles[ValidIdx] : Rig;
+            const int32 RobotNum = FriendlyNumbers.IsValidIndex(ValidIdx) ? FriendlyNumbers[ValidIdx] : 7;
+            if (IsValid(TargetVeh))
+            {
+                const FVector SpecPivot = TargetVeh->GetActorLocation() + FVector(0., 0., 110.);
+                const FRotator Look(FMath::Clamp(OrbitPitch, -58.0, 20.0), OrbitYaw, 0.0);
+                const FVector CamDir = Look.Vector();
+                const double DesiredDist = FMath::Clamp(CommanderSpectateDistCm, 180.0, 480.0);
+                FCollisionQueryParams SpecQ(SCENE_QUERY_STAT(RMSimCommanderSpectate), false, TargetVeh);
+                FHitResult SpecHit;
+                const bool bBlocked = GetWorld()->SweepSingleByChannel(
+                    SpecHit, SpecPivot, SpecPivot - CamDir * DesiredDist, FQuat::Identity,
+                    ECC_Camera, FCollisionShape::MakeSphere(12.0f), SpecQ);
+                const double ClearDist = bBlocked ? FMath::Max(65.0, DesiredDist * SpecHit.Time - 8.0) : DesiredDist;
+                ChaseCamera->SetActorLocationAndRotation(SpecPivot - CamDir * ClearDist, Look);
+                ChaseCamera->GetCameraComponent()->SetFieldOfView(58.0f);
+                ActiveCommanderCamLabel = FString::Printf(TEXT("己方观战 #%d %s"), RobotNum,
+                    RobotNum == 7 ? TEXT("哨兵") : TEXT("步兵"));
+            }
+        }
+        Referee->SetCommanderCameraLabel(ActiveCommanderCamLabel);
+        if (PC->GetViewTarget() != ChaseCamera) PC->SetViewTarget(ChaseCamera);
+        return;
+    }
     const FVector Pivot = Rig->GetActorLocation() + FVector(0, 0, ChasePivotHeightCm);
     double ViewYaw = OrbitYaw;
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1446,10 +1614,20 @@ void AImportLabGameMode::UpdatePlayerView(APlayerController* PC)
     ChaseCamera->GetCameraComponent()->SetFieldOfView(55.0f);
     if (USceneCaptureComponent2D* Aim = GetAimCapture())
     {
-        SightCamera->SetActorTransform(Aim->GetComponentTransform());
-        const float SightFov = bSightZoom ? 15.0f : static_cast<float>(ScopeBaseFov);
-        SightCamera->GetCameraComponent()->SetFieldOfView(SightFov);
-        Aim->FOVAngle = SightFov; // Manual preview optics; no calibrated sensor-rate claim.
+        if (UsesInfantryFpvManualAim())
+        {
+            // Decoupled Infantry FPV camera: mounted on the turret pivot oriented by smooth eye
+            // angles instead of copying the pitched-up / gyro-switching gun barrel directly.
+            SightCamera->SetActorLocationAndRotation(Aim->GetComponentLocation(), FRotator(OrbitPitch, OrbitYaw, 0.0));
+            SightCamera->GetCameraComponent()->SetFieldOfView(static_cast<float>(InfantryFpvFov));
+        }
+        else
+        {
+            SightCamera->SetActorTransform(Aim->GetComponentTransform());
+            const float SightFov = bSightZoom ? 15.0f : static_cast<float>(ScopeBaseFov);
+            SightCamera->GetCameraComponent()->SetFieldOfView(SightFov);
+            Aim->FOVAngle = SightFov; // Manual preview optics; no calibrated sensor-rate claim.
+        }
     }
     AActor* Wanted = bSightMode && !bFreeLook ? SightCamera : ChaseCamera;
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1467,12 +1645,133 @@ void AImportLabGameMode::TickManualControl(float DeltaSeconds)
     bool Focused = ViewportClient && ViewportClient->Viewport &&
         ViewportClient->Viewport->HasFocus() && ViewportClient->Viewport->IsForegroundWindow();
 #if WITH_DEV_AUTOMATION_TESTS
+    static const bool bManualAimInputProbe = FParse::Param(FCommandLine::Get(), TEXT("RefereeManualAimInputProbe"));
+    if (bManualAimInputProbe && ManualAimBridge && Referee)
+    {
+        if (Elapsed < .1) Referee->StartMatchNow();
+        FManualControlInput Input;
+        Input.Focused = true;
+        Input.ToggleSight = bSightMode != (Elapsed >= 3. && Elapsed < 14.);
+        Input.Zoom = Elapsed >= 6. && Elapsed < 11.;
+        Input.Fire = Elapsed >= 9. && Elapsed < 9.22;
+        ApplyManualInput(Input, DeltaSeconds);
+        if (Elapsed >= 17.) FPlatformMisc::RequestExitWithStatus(false, 0);
+        return;
+    }
     Focused = Focused && !bMatchOpponentGyroFixture;
 #endif
+    const bool bDecryptLocked = Referee && Referee->IsCommanderDecrypting();
     const bool bShiftPressed = PC->WasInputKeyJustPressed(EKeys::LeftShift) || PC->WasInputKeyJustPressed(EKeys::RightShift);
     const bool bShiftDown = PC->IsInputKeyDown(EKeys::LeftShift) || PC->IsInputKeyDown(EKeys::RightShift);
-    const bool bDartPressed = Referee && Focused && PC->WasInputKeyJustPressed(EKeys::K);
-    if (bDartPressed) bDartTargetKeyHeld = bShiftDown || bShiftPressed;
+    const bool bCommanderFireKey = !bDecryptLocked && (bCommanderSeatMode || bDartOnlyTestMode) && PC->WasInputKeyJustPressed(EKeys::SpaceBar);
+    const bool bDartPressed = !bDecryptLocked && Referee && Focused && (PC->WasInputKeyJustPressed(EKeys::K) || bCommanderFireKey);
+    if (bDartPressed) bDartTargetKeyHeld = !bCommanderFireKey && (bShiftDown || bShiftPressed);
+
+    // Commander & Dart-Only Multi-Camera & Radar Controls:
+    // While decrypting an opponent's EM wave, ALL other Commander actions are locked!
+    if ((bCommanderSeatMode || bDartOnlyTestMode) && Focused)
+    {
+        if (bDecryptLocked)
+        {
+            if (PC->WasInputKeyJustPressed(EKeys::Up)) Referee->SubmitCommanderDecryptDir(ERMUCDecryptDir::Up);
+            else if (PC->WasInputKeyJustPressed(EKeys::Right)) Referee->SubmitCommanderDecryptDir(ERMUCDecryptDir::Right);
+            else if (PC->WasInputKeyJustPressed(EKeys::Down)) Referee->SubmitCommanderDecryptDir(ERMUCDecryptDir::Down);
+            else if (PC->WasInputKeyJustPressed(EKeys::Left)) Referee->SubmitCommanderDecryptDir(ERMUCDecryptDir::Left);
+            else if (PC->WasInputKeyJustPressed(EKeys::SpaceBar) || PC->WasInputKeyJustPressed(EKeys::Enter))
+            {
+                Referee->SubmitCommanderDecryptConfirm();
+            }
+            else if (PC->WasInputKeyJustPressed(EKeys::Escape))
+            {
+                Referee->AbortCommanderDecrypt();
+            }
+        }
+        else
+        {
+            if (PC->WasInputKeyJustPressed(EKeys::Zero) || PC->WasInputKeyJustPressed(EKeys::NumPadZero))
+            {
+                CommanderCamMode = ECommanderCamMode::TopDown;
+            }
+            if ((PC->WasInputKeyJustPressed(EKeys::Four) || PC->WasInputKeyJustPressed(EKeys::NumPadFour)) && !bDartOnlyTestMode)
+            {
+                CommanderCamMode = ECommanderCamMode::RadarStand;
+                CommanderRadarYawOffsetDeg = 0.0;
+                CommanderRadarPitchOffsetDeg = 0.0;
+                CommanderRadarFovDeg = 62.0f;
+            }
+            if (Referee && !bDartOnlyTestMode)
+            {
+                if (PC->WasInputKeyJustPressed(EKeys::V)) Referee->RequestOwnRadarDoubleVulnerability();
+                if (PC->WasInputKeyJustPressed(EKeys::J)) Referee->RequestOwnRadarJammerAction();
+            }
+            const FKey NumKeys[3] = {EKeys::One, EKeys::Two, EKeys::Three};
+            const FKey PadKeys[3] = {EKeys::NumPadOne, EKeys::NumPadTwo, EKeys::NumPadThree};
+            if (Referee)
+            {
+                TArray<AVehicleRig*> FriendlyVehicles;
+                TArray<int32> FriendlyNumbers;
+                Referee->GetFriendlyRobots(FriendlyVehicles, FriendlyNumbers);
+                for (int32 K = 0; K < 3; ++K)
+                {
+                    if ((PC->WasInputKeyJustPressed(NumKeys[K]) || PC->WasInputKeyJustPressed(PadKeys[K])) && K < FriendlyVehicles.Num())
+                    {
+                        CommanderSpectateIndex = K;
+                        CommanderCamMode = ECommanderCamMode::VehicleSpectate;
+                        if (AVehicleRig* Chosen = FriendlyVehicles[K]; IsValid(Chosen))
+                        {
+                            OrbitYaw = Chosen->GetActorRotation().Yaw;
+                            OrbitPitch = -16.0;
+                            CommanderSpectateDistCm = FMath::Clamp(CommanderSpectateDistCm, 220.0, 420.0);
+                        }
+                    }
+                }
+            }
+            if (CommanderCamMode == ECommanderCamMode::VehicleSpectate)
+            {
+                const int32 ZoomStep = (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) ? -1 : 0) +
+                    (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) ? 1 : 0);
+                if (ZoomStep != 0)
+                {
+                    CommanderSpectateDistCm = FMath::Clamp(CommanderSpectateDistCm + ZoomStep * 30.0, 180.0, 480.0);
+                }
+            }
+            else if (CommanderCamMode == ECommanderCamMode::RadarStand)
+            {
+                const int32 ZoomStep = (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) ? -1 : 0) +
+                    (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) ? 1 : 0);
+                if (ZoomStep != 0)
+                {
+                    CommanderRadarFovDeg = FMath::Clamp(CommanderRadarFovDeg + ZoomStep * 5.0f, 32.0f, 78.0f);
+                }
+                if (PC->IsInputKeyDown(EKeys::RightMouseButton) && PC->PlayerInput)
+                {
+                    CommanderRadarYawOffsetDeg = FMath::Clamp(
+                        CommanderRadarYawOffsetDeg + PC->PlayerInput->GetRawKeyValue(EKeys::MouseX) * 0.22, -55.0, 55.0);
+                    CommanderRadarPitchOffsetDeg = FMath::Clamp(
+                        CommanderRadarPitchOffsetDeg + PC->PlayerInput->GetRawKeyValue(EKeys::MouseY) * 0.18, -32.0, 24.0);
+                }
+            }
+            else if (CommanderCamMode == ECommanderCamMode::TopDown)
+            {
+                const double PanSpeed = 820.0 * FMath::Clamp(double(DeltaSeconds), 0.001, 0.05);
+                const double ForwardAxis = (PC->IsInputKeyDown(EKeys::W) ? 1. : 0.) - (PC->IsInputKeyDown(EKeys::S) ? 1. : 0.);
+                const double RightAxis = (PC->IsInputKeyDown(EKeys::D) ? 1. : 0.) - (PC->IsInputKeyDown(EKeys::A) ? 1. : 0.);
+                const double YawRad = FMath::DegreesToRadians(CommanderOverviewYawDeg);
+                const FVector Fwd(FMath::Cos(YawRad), FMath::Sin(YawRad), 0.);
+                const FVector Rgt(-FMath::Sin(YawRad), FMath::Cos(YawRad), 0.);
+                CommanderOverviewPosCm += (Fwd * ForwardAxis + Rgt * RightAxis) * PanSpeed;
+                CommanderOverviewPosCm.X = FMath::Clamp(CommanderOverviewPosCm.X, -1220., 1220.);
+                CommanderOverviewPosCm.Y = FMath::Clamp(CommanderOverviewPosCm.Y, -680., 680.);
+                const int32 ZoomStep = (PC->WasInputKeyJustPressed(EKeys::MouseScrollUp) ? -1 : 0) +
+                    (PC->WasInputKeyJustPressed(EKeys::MouseScrollDown) ? 1 : 0);
+                CommanderOverviewPosCm.Z = FMath::Clamp(CommanderOverviewPosCm.Z + ZoomStep * 90.0, 380., 860.);
+                if (PC->IsInputKeyDown(EKeys::RightMouseButton) && PC->PlayerInput)
+                {
+                    CommanderOverviewYawDeg = FMath::UnwindDegrees(CommanderOverviewYawDeg + PC->PlayerInput->GetRawKeyValue(EKeys::MouseX) * 0.25);
+                }
+            }
+        }
+    }
 
     TSharedPtr<FJsonObject> BeforeInput;
     auto NoteEdges = [this, PC, Focused, &BeforeInput](FKey Key, const TCHAR* Name)
@@ -1535,6 +1834,10 @@ void AImportLabGameMode::TickManualControl(float DeltaSeconds)
         Input.ToggleSight = Focused && bShiftReleased && !bShiftDown && MatchShiftGesture == EMatchShiftGesture::Sight;
         if (!Focused || !bShiftDown) MatchShiftGesture = EMatchShiftGesture::Idle;
     }
+    if (bCommanderSeatMode || bDartOnlyTestMode || bRosControl || bRosAimControl)
+    {
+        Input.ToggleSight = false;
+    }
     Input.Zoom = PC->IsInputKeyDown(EKeys::RightMouseButton);
     Input.Fire = PC->IsInputKeyDown(EKeys::LeftMouseButton);
     Input.RestartRound = PC->WasInputKeyJustPressed(EKeys::R);
@@ -1548,10 +1851,12 @@ void AImportLabGameMode::TickManualControl(float DeltaSeconds)
     Input.MapDrag = PC->IsInputKeyDown(EKeys::RightMouseButton);
     Input.MapPing = PC->WasInputKeyJustPressed(EKeys::LeftMouseButton);
     Input.MapPointOfInterest = PC->WasInputKeyJustPressed(EKeys::MiddleMouseButton);
-    if (Referee && Focused)
+    if (Referee && Focused && !bDecryptLocked)
     {
         if (PC->WasInputKeyJustPressed(EKeys::F) || PC->WasInputKeyJustPressed(EKeys::F3))
             Referee->RequestOwnAmmoPurchase();
+        if (PC->WasInputKeyJustPressed(EKeys::H))
+            Referee->RequestOwnRemoteHeal();
         if (PC->WasInputKeyJustPressed(EKeys::L)) Referee->ToggleOwnDartTray();
         if (bDartPressed)
         {
@@ -1564,7 +1869,6 @@ void AImportLabGameMode::TickManualControl(float DeltaSeconds)
         if (PC->WasInputKeyJustPressed(EKeys::F7)) Referee->ResetMatch(true);
         if (PC->WasInputKeyJustPressed(EKeys::F8)) Referee->ToggleFriendlyTeam();
         if (PC->WasInputKeyJustPressed(EKeys::F9)) Referee->InjectSelfArmorHit(0, 20);
-        if (PC->WasInputKeyJustPressed(EKeys::F10)) Referee->ToggleDebugOverlay();
     }
     if (!Focused || PC->WasInputKeyJustReleased(EKeys::K)) bDartTargetKeyHeld = false;
     float CursorX = -1.0f, CursorY = -1.0f;
@@ -1635,6 +1939,12 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
     const bool bPrimaryInfantryAI = Referee && Referee->IsInfantryAiControlledFor(Rig);
     if (!Input.Focused)
     {
+        bManualAimTrackingActive = false;
+        if (ManualAimBridge)
+        {
+            FVector UnusedDirection;
+            ManualAimBridge->UpdateManualAim(UsesInfantryFpvManualAim() ? !bFreeLook : (bSightMode && !bFreeLook), false, UnusedDirection);
+        }
         bPrecisionDrive=false;
         bMapDragging=false;
         if (Rig->IsContactPhysics() && !bRosControl && !bPrimaryInfantryAI)
@@ -1681,7 +1991,7 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
 #endif
                 Rig->SetContactDrive(0, 0, true);
         }
-        if(RosBridge&&!bBridgeControlsOpponent)RosBridge->SetOperatorBrake(false);
+        if(RosBridge&&!bBridgeControlsOpponent&&!bPhysicalMatch&&!bCommanderSeatMode&&!bDartOnlyTestMode)RosBridge->SetOperatorBrake(false);
         if(Training&&!bRosAimControl)if(auto* Aim=GetAimCapture())Training->Advance(FMath::Clamp(DeltaSeconds,0.,.25),false,false,Aim->GetComponentTransform());
         if(Referee){auto* Aim=GetAimCapture();Referee->Advance(DeltaSeconds,false,Aim?Aim->GetComponentTransform():FTransform::Identity,AimWorldTarget,bAimTargetValid,Aim!=nullptr);}
         bHadInputFocus = false;
@@ -1754,17 +2064,33 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
         RecenterView(HeldManualAimDirection);
         MouseX = MouseY = 0.0;
     }
-    bSightZoom = bSightMode && Input.Zoom && !MapConsumesMouse;
-    const double Sensitivity = MouseSensitivity * (bSightMode && !bFreeLook ? (bSightZoom ? 15.0 : ScopeBaseFov) / 55.0 : 1.0);
-    OrbitYaw = FRotator::NormalizeAxis(OrbitYaw + MouseX * Sensitivity);
-    OrbitPitch = FMath::Clamp(OrbitPitch + MouseY * Sensitivity, -60.0, 45.0);
+    const bool bDecoupledInfantryAim = UsesInfantryFpvManualAim();
+    bSightZoom = !bDecoupledInfantryAim && bSightMode && Input.Zoom && !MapConsumesMouse;
+    const double ActiveSightFov = bDecoupledInfantryAim ? InfantryFpvFov : (bSightZoom ? 15.0 : ScopeBaseFov);
+    const double Sensitivity = MouseSensitivity * (bSightMode && !bFreeLook ? ActiveSightFov / 55.0 : 1.0);
+    const bool bAllowOrbitMouse = !(bCommanderSeatMode || bDartOnlyTestMode) || CommanderCamMode == ECommanderCamMode::VehicleSpectate;
+    if (bAllowOrbitMouse)
+    {
+        OrbitYaw = FRotator::NormalizeAxis(OrbitYaw + MouseX * Sensitivity);
+        OrbitPitch = FMath::Clamp(OrbitPitch + MouseY * Sensitivity, -60.0, 45.0);
+    }
     if (!bFreeLook && (!FMath::IsNearlyZero(MouseX) || !FMath::IsNearlyZero(MouseY)))
         bHoldManualAimDirection = false;
     if (bSightMode && !bFreeLook)
-        ScopeBaseFov = FMath::Clamp(ScopeBaseFov - CameraWheelSteps * 3.0, 15.0, 30.0);
-    else ChaseDistanceCm = FMath::Clamp(ChaseDistanceCm - CameraWheelSteps * 35.0, 180.0, 800.0);
+    {
+        if (bDecoupledInfantryAim)
+            InfantryFpvFov = FMath::Clamp(InfantryFpvFov - CameraWheelSteps * 5.0, 35.0, 85.0);
+        else
+            ScopeBaseFov = FMath::Clamp(ScopeBaseFov - CameraWheelSteps * 3.0, 15.0, 30.0);
+    }
+    else if (!(bCommanderSeatMode || bDartOnlyTestMode))
+    {
+        ChaseDistanceCm = FMath::Clamp(ChaseDistanceCm - CameraWheelSteps * 35.0, 180.0, 800.0);
+    }
 
-    if(Rig->IsContactPhysics()&&AllowTrigger&&(!bRosControl||(RosBridge&&RosBridge->SupportsOperatorGyro())))
+    const bool bManualControlsRosBridge = RosBridge && !bBridgeControlsOpponent &&
+        !bPhysicalMatch && !bCommanderSeatMode && !bDartOnlyTestMode;
+    if(Rig->IsContactPhysics()&&AllowTrigger&&(!bRosControl||(bManualControlsRosBridge&&RosBridge->SupportsOperatorGyro())))
     {
         if(Input.ToggleGyro&&Rig->HasSteeringModules())bGyroMode=!bGyroMode;
         GyroSpeedRadS=FMath::Clamp(GyroSpeedRadS+Input.GyroSpeedSteps*Rig->GetDriveParameter(TEXT("GyroStepRadS")),
@@ -1772,7 +2098,7 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
     }
     const double Throttle = FMath::Clamp(Input.Throttle, -1.0, 1.0);
     const bool Brake = Input.Brake;
-    if(RosBridge&&!bBridgeControlsOpponent)
+    if(bManualControlsRosBridge)
     {
         RosBridge->SetOperatorBrake(Brake);
         RosBridge->SetOperatorGyro(bGyroMode?GyroSpeedRadS:0.0);
@@ -1789,13 +2115,60 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
         TurnDegreesPerSecond = FMath::FindDeltaAngleDegrees(BeforeMove.Rotator().Yaw, Rig->GetActorRotation().Yaw) / Step;
     }
 
+    FVector ManualAimDirection = FVector::ZeroVector;
+    const bool bTrackingArmor = ManualAimBridge && ManualAimBridge->UpdateManualAim(
+        bDecoupledInfantryAim ? !bFreeLook : (bSightMode && !bFreeLook),
+        Input.Zoom && AllowTrigger && !MapConsumesMouse && Referee && Referee->IsOwnAlive(),
+        ManualAimDirection);
+    bManualAimTrackingActive = bTrackingArmor;
+    if (bTrackingArmor)
+    {
+        bHoldManualAimDirection = false;
+        if (!bDecoupledInfantryAim)
+        {
+            RecenterView(ManualAimDirection);
+        }
+        else if (bSightMode && !bFreeLook)
+        {
+            // Decoupled Infantry FPV eye tracking: follow the visually detected armor direction
+            // (instead of gravity-elevated barrel pitch) with angular deadzone + gentle damping.
+            FVector ArmorPointCm, ArmorDir;
+            double ArmorDistCm = 0.0;
+            const FVector EyeTargetDir = (ManualAimBridge &&
+                ManualAimBridge->GetManualAimArmorPoint(ArmorPointCm, ArmorDir, ArmorDistCm))
+                ? ArmorDir : ManualAimDirection;
+            const FRotator TargetLook = EyeTargetDir.Rotation();
+            const double YawErr = FRotator::NormalizeAxis(TargetLook.Yaw - OrbitYaw);
+            const double ClampedPitch = FMath::Clamp(static_cast<double>(TargetLook.Pitch), -45.0, 22.0);
+            const double PitchErr = ClampedPitch - OrbitPitch;
+            const double FollowAlpha = 1.0 - FMath::Exp(-4.5 * Step);
+            constexpr double YawDeadzoneDeg = 3.5;
+            constexpr double PitchDeadzoneDeg = 4.5;
+            if (FMath::Abs(YawErr) > YawDeadzoneDeg)
+            {
+                const double Excess = YawErr - FMath::Sign(YawErr) * YawDeadzoneDeg;
+                OrbitYaw = FRotator::NormalizeAxis(OrbitYaw + Excess * FollowAlpha);
+            }
+            if (FMath::Abs(PitchErr) > PitchDeadzoneDeg)
+            {
+                const double Excess = PitchErr - FMath::Sign(PitchErr) * PitchDeadzoneDeg;
+                OrbitPitch = FMath::Clamp(OrbitPitch + Excess * FollowAlpha, -60.0, 30.0);
+            }
+        }
+    }
     UpdatePlayerView(PC);
     if (USceneCaptureComponent2D* Aim = GetAimCapture())
     {
         if (!bRosControl && !bRosAimControl && !bPrimaryInfantryAI)
         {
             FVector DesiredWorldDirection;
-            if (bControlProbeActive && bProbeAimWorldTargetOverride && bAimTargetValid)
+            if (bTrackingArmor)
+            {
+                DesiredWorldDirection = ManualAimDirection;
+                AimWorldTarget = TraceViewPoint(Aim->GetComponentLocation(), DesiredWorldDirection);
+                bAimTargetValid = true;
+            }
+            else if (bControlProbeActive && bProbeAimWorldTargetOverride && bAimTargetValid)
             {
                 DesiredWorldDirection = (AimWorldTarget - Aim->GetComponentLocation()).GetSafeNormal();
             }
@@ -1814,7 +2187,11 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
             else
             {
                 const FVector ViewDirection = ChaseCamera->GetActorForwardVector().GetSafeNormal();
-                const FVector Muzzle = Aim->GetComponentLocation();
+                // During gyro spin, use the turret axis center rather than the 10cm-offset barrel muzzle
+                // so the geometric offset does not orbit DesiredWorldDirection.
+                const FVector Muzzle = bGyroMode
+                    ? (Rig->GetActorLocation() + FVector(0., 0., 32.))
+                    : Aim->GetComponentLocation();
                 AimWorldTarget = TraceViewPoint(ChaseCamera->GetActorLocation(), ViewDirection);
                 const FVector ToTarget = AimWorldTarget - Muzzle;
                 const FVector2D ViewPlanar(ViewDirection.X, ViewDirection.Y);
@@ -1854,10 +2231,12 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
                     !AngularVelocity.IsNearlyZero(1.e-3))
                 {
                     // Fixed world aim seen from the rotating chassis: d(local direction)/dt = -omega x direction.
+                    // Apply Yaw feedforward only; extrapolating instantaneous chassis roll/pitch bounce
+                    // into PitchFeedforward saturates the high-Kd pitch servo during gyro spin.
                     const FVector BodyOmega = BodyPose.InverseTransformVectorNoScale(AngularVelocity);
                     const FVector DirectionRate = FVector::CrossProduct(LocalDirection, BodyOmega);
                     YawFeedforward = (LocalDirection.Y * DirectionRate.X - LocalDirection.X * DirectionRate.Y) / HorizontalSquared;
-                    PitchFeedforward = -DirectionRate.Z / FMath::Sqrt(HorizontalSquared);
+                    PitchFeedforward = 0.0;
                     ExpiresWall = FPlatformTime::Seconds() + .05;
                 }
             }
@@ -1865,6 +2244,9 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
                 FMath::Clamp(DeltaYaw, -YawBudget, YawBudget),
                 FMath::Clamp(DeltaPitch, -PitchBudget, PitchBudget),
                 YawFeedforward, PitchFeedforward, ExpiresWall);
+            // Engage 1000 Hz native world-space gimbal stabilization so chassis spin & suspension
+            // roll/pitch cannot leak into the turret between 30-60 Hz game frames.
+            Rig->SetWorldGimbalDirection(DesiredWorldDirection, true);
         }
         if (Training && !bRosAimControl)
             Training->Advance(FMath::Clamp(DeltaSeconds,0.,.25),Input.Fire&&AllowTrigger&&!bRosControl&&!MapConsumesMouse,
@@ -1907,17 +2289,37 @@ void AImportLabGameMode::ApplyManualInput(const FManualControlInput& Input, doub
             }
             else
             {
-                const double MaximumDriveSpeed=Rig->GetDriveParameter(Throttle>=0?TEXT("MaxForwardSpeedMps"):TEXT("MaxReverseSpeedMps"));
-                const double DriveSpeed=Throttle*(bPrecisionDrive?FMath::Min(MaximumDriveSpeed,Rig->GetDriveParameter(TEXT("PrecisionSpeedMps"))):MaximumDriveSpeed);
+                // Cap manual driving to a responsive indoor RMUC speed (2.5 m/s) instead of the 4.7 m/s raw profile cap,
+                // so manual operators can steer cleanly around arena obstacles without slamming into walls.
+                constexpr double ManualIndoorCapMps = 2.5;
+                const double ProfileSpeed = Rig->GetDriveParameter(Throttle>=0?TEXT("MaxForwardSpeedMps"):TEXT("MaxReverseSpeedMps"));
+                const double MaximumDriveSpeed = bControlProbeActive ? ProfileSpeed : FMath::Min(ProfileSpeed, ManualIndoorCapMps);
+                const double PrecisionCap = FMath::Max(Rig->GetDriveParameter(TEXT("PrecisionSpeedMps")), 0.55);
+                const double DriveSpeed=Throttle*(bPrecisionDrive?FMath::Min(MaximumDriveSpeed,PrecisionCap):MaximumDriveSpeed);
                 if (Rig->HasSteeringModules())
                 {
                     // Sample after this frame's gimbal update: driving and both map arrows share actual heading.
                     const FVector2D Forward=GetGimbalPlanarForwardRos();
                     const FVector2D Left(-Forward.Y,Forward.X);
-                    const double LateralSpeed=bPrecisionDrive?FMath::Min(Rig->GetDriveParameter(TEXT("MaxLateralSpeedMps")),Rig->GetDriveParameter(TEXT("PrecisionSpeedMps"))):Rig->GetDriveParameter(TEXT("MaxLateralSpeedMps"));
+                    const double ProfileLat = Rig->GetDriveParameter(TEXT("MaxLateralSpeedMps"));
+                    const double MaxLat = bControlProbeActive ? ProfileLat : FMath::Min(ProfileLat, ManualIndoorCapMps);
+                    const double LateralSpeed=bPrecisionDrive?FMath::Min(MaxLat,PrecisionCap):MaxLat;
                     FVector2D WorldVelocity=Forward*DriveSpeed+Left*FMath::Clamp(Input.Strafe,-1.,1.)*LateralSpeed;
-                    if(bPrecisionDrive&&WorldVelocity.Size()>Rig->GetDriveParameter(TEXT("PrecisionSpeedMps")))WorldVelocity=WorldVelocity.GetSafeNormal()*Rig->GetDriveParameter(TEXT("PrecisionSpeedMps"));
-                    const double YawRate=bGyroMode?GyroSpeedRadS:-FMath::Clamp(Input.Turn,-1.,1.)*Rig->GetDriveParameter(TEXT("ManualYawRateRadS"));
+                    const double PlanarLimit = bPrecisionDrive ? PrecisionCap : MaximumDriveSpeed;
+                    if(WorldVelocity.Size()>PlanarLimit)WorldVelocity=WorldVelocity.GetSafeNormal()*PlanarLimit;
+                    double YawRate=bGyroMode?GyroSpeedRadS:-FMath::Clamp(Input.Turn,-1.,1.)*Rig->GetDriveParameter(TEXT("ManualYawRateRadS"));
+                    // Soft RMUC chassis power governor: when buffer dips below 30 J, gently scale speed/spin
+                    // so normal manual driving + gyro does not accidentally self-destruct from overpower.
+                    if (!bControlProbeActive && Referee && !Brake)
+                    {
+                        const double BufJ = Referee->GetOwnChassisBufferEnergyJ();
+                        if (BufJ < 30.0)
+                        {
+                            const double Scale = FMath::Clamp(0.55 + 0.45 * (BufJ / 30.0), 0.55, 1.0);
+                            WorldVelocity *= Scale;
+                            if (bGyroMode) YawRate *= Scale;
+                        }
+                    }
                     Rig->SetContactPlanarDrive(WorldVelocity,YawRate,true,Brake);
                 }
                 else Rig->SetContactDrive(DriveSpeed,-FMath::Clamp(Input.Steer,-1.,1.)*Rig->GetDriveParameter(TEXT("ManualYawRateRadS")),Brake);
@@ -2024,10 +2426,18 @@ void AImportLabGameMode::WriteInputEvidence(const TSharedPtr<FJsonObject>& Befor
         UE_LOG(LogRMSim, Warning, TEXT("Cannot write input evidence: %s"), *InputEvidencePath);
 }
 
+bool AImportLabGameMode::UsesInfantryFpvManualAim() const
+{
+    return ManualAimBridge != nullptr && ManualAimBridge->UsesDecoupledManualAim();
+}
+
 FString AImportLabGameMode::GetControlHudText() const
 {
     const FString Mode = bFreeLook ? TEXT("FREE LOOK") : bSightMode ?
-        FString::Printf(TEXT("SIGHT %.0f deg"), bSightZoom ? 15.0 : ScopeBaseFov) : TEXT("CHASE 55 deg");
+        (UsesInfantryFpvManualAim()
+            ? FString::Printf(TEXT("FPV %.0f deg%s"), InfantryFpvFov, bManualAimTrackingActive ? TEXT(" [AUTO-AIM]") : TEXT(""))
+            : FString::Printf(TEXT("SIGHT %.0f deg"), bSightZoom ? 15.0 : ScopeBaseFov))
+        : FString::Printf(TEXT("CHASE 55 deg%s"), bManualAimTrackingActive ? TEXT(" [AUTO-AIM]") : TEXT(""));
     const FString Region = Rig ? FString::Join(StageMap.RegionsAt(Rig->GetActorLocation()), TEXT(", ")) : FString();
     const auto* Viewport=GEngine?Cast<URMSimViewportClient>(GEngine->GameViewport):nullptr;
     const double DrawHz=Viewport?Viewport->GetMeasuredSceneHz():0.;
@@ -2055,6 +2465,12 @@ bool AImportLabGameMode::GetGunWorldPoint(FVector& OutPoint) const
     return false;
 }
 
+bool AImportLabGameMode::GetManualAimTargetWorldPoint(FVector& OutPointCm, double& OutDistanceCm) const
+{
+    FVector ArmorDir;
+    return ManualAimBridge && ManualAimBridge->GetManualAimArmorPoint(OutPointCm, ArmorDir, OutDistanceCm);
+}
+
 bool AImportLabGameMode::ShouldShowDebugHud() const
 {
     return !Referee || Referee->IsDebugOverlayVisible();
@@ -2062,7 +2478,18 @@ bool AImportLabGameMode::ShouldShowDebugHud() const
 
 void AImportLabGameMode::DrawRefereeHud(AHUD* Hud, UCanvas* Canvas) const
 {
-    if (Referee) Referee->DrawMatchHud(Hud, Canvas, bGyroMode ? GyroSpeedRadS : 0.0);
+    if (!Referee) return;
+    if (bCommanderSeatMode || bDartOnlyTestMode)
+    {
+        // Draw onboard dart camera CRT snow transition & 525nm green-light detection on Canvas
+        // (Slate Rhine Lab 3D Optical Glass HUD automatically composites cleanly ON TOP of the snow!).
+        FRMUCDartOnboardFeedState OnboardFeed;
+        if (Referee->GetActiveOnboardDartFeed(Referee->IsFriendlyRed(), OnboardFeed))
+        {
+            Referee->DrawOnboardDartCameraOverlay(Hud, Canvas, OnboardFeed);
+        }
+    }
+    Referee->DrawMatchHud(Hud, Canvas, bGyroMode ? GyroSpeedRadS : 0.0, IsManualAimLocked());
 }
 
 bool AImportLabGameMode::DrawDartBlackout(AHUD* Hud, UCanvas* Canvas) const
@@ -2093,14 +2520,46 @@ void AImportLabHUD::DrawHUD()
         DrawLine(X, Y - 12, X, Y - 4, FLinearColor::White, 1.5f); DrawLine(X, Y + 4, X, Y + 12, FLinearColor::White, 1.5f);
     }
     FVector GunPoint; FVector2D Screen;
-    if (PlayerOwner && Mode->IsGunReticleVisible() && Mode->GetGunWorldPoint(GunPoint) && PlayerOwner->ProjectWorldLocationToScreen(GunPoint, Screen, true) &&
+    const bool bManualLocked = Mode->IsManualAimLocked();
+    if (PlayerOwner && bManualLocked)
+    {
+        FVector ArmorPoint;
+        double ArmorDistCm = 0.0;
+        const bool bHasArmorPoint = Mode->GetManualAimTargetWorldPoint(ArmorPoint, ArmorDistCm);
+        const bool bHasFallbackPoint = !bHasArmorPoint && Mode->GetGunWorldPoint(ArmorPoint);
+        if ((bHasArmorPoint || bHasFallbackPoint) &&
+            PlayerOwner->ProjectWorldLocationToScreen(ArmorPoint, Screen, true) &&
+            Screen.X >= 0 && Screen.X <= Canvas->SizeX && Screen.Y >= 0 && Screen.Y <= Canvas->SizeY)
+        {
+            // Emerald-green corner-bracket lock box directly centered on the visually detected armor plate.
+            const FLinearColor LockColor(0.15f, 1.0f, 0.55f);
+            const float Half = bHasArmorPoint
+                ? FMath::Clamp(static_cast<float>(2000.0 / FMath::Max(120.0, ArmorDistCm)), 11.0f, 26.0f)
+                : 12.0f;
+            const float Arm = FMath::Max(5.0f, Half * 0.45f);
+            const float L = Screen.X - Half, R = Screen.X + Half, T = Screen.Y - Half, B = Screen.Y + Half;
+            DrawLine(L, T, L + Arm, T, LockColor, 2.2f);
+            DrawLine(L, T, L, T + Arm, LockColor, 2.2f);
+            DrawLine(R, T, R - Arm, T, LockColor, 2.2f);
+            DrawLine(R, T, R, T + Arm, LockColor, 2.2f);
+            DrawLine(L, B, L + Arm, B, LockColor, 2.2f);
+            DrawLine(L, B, L, B - Arm, LockColor, 2.2f);
+            DrawLine(R, B, R - Arm, B, LockColor, 2.2f);
+            DrawLine(R, B, R, B - Arm, LockColor, 2.2f);
+            DrawLine(Screen.X - 2.0f, Screen.Y, Screen.X + 2.0f, Screen.Y, LockColor, 1.5f);
+            DrawLine(Screen.X, Screen.Y - 2.0f, Screen.X, Screen.Y + 2.0f, LockColor, 1.5f);
+        }
+    }
+    else if (PlayerOwner && Mode->IsGunReticleVisible() && Mode->GetGunWorldPoint(GunPoint) &&
+        PlayerOwner->ProjectWorldLocationToScreen(GunPoint, Screen, true) &&
         Screen.X >= 0 && Screen.X <= Canvas->SizeX && Screen.Y >= 0 && Screen.Y <= Canvas->SizeY)
     {
         const FLinearColor GunColor(1.0f, 0.65f, 0.1f);
-        DrawLine(Screen.X - 4, Screen.Y - 4, Screen.X + 4, Screen.Y - 4, GunColor, 2);
-        DrawLine(Screen.X + 4, Screen.Y - 4, Screen.X + 4, Screen.Y + 4, GunColor, 2);
-        DrawLine(Screen.X + 4, Screen.Y + 4, Screen.X - 4, Screen.Y + 4, GunColor, 2);
-        DrawLine(Screen.X - 4, Screen.Y + 4, Screen.X - 4, Screen.Y - 4, GunColor, 2);
+        const float Half = 4.0f;
+        DrawLine(Screen.X - Half, Screen.Y - Half, Screen.X + Half, Screen.Y - Half, GunColor, 2);
+        DrawLine(Screen.X + Half, Screen.Y - Half, Screen.X + Half, Screen.Y + Half, GunColor, 2);
+        DrawLine(Screen.X + Half, Screen.Y + Half, Screen.X - Half, Screen.Y + Half, GunColor, 2);
+        DrawLine(Screen.X - Half, Screen.Y + Half, Screen.X - Half, Screen.Y - Half, GunColor, 2);
     }
 }
 

@@ -42,7 +42,10 @@ public:
     bool IsLoaded() const { return !Zones.IsEmpty(); }
     const FRMUCFieldZone* Find(ERMUCFieldZoneKind Kind, ERMUCFieldZoneSide Side) const;
     bool HasTraversalInterruption(const FVector& PositionM) const;
+    const FRMUCFieldZone* FindTraversalZoneAt(const FVector& PositionM) const;
+    bool IsInAssemblyZone(ERMUCFieldZoneSide Side, const FVector& PositionM) const;
     const TArray<FRMUCFieldZone>& GetZones() const { return Zones; }
+    const TArray<FRMUCFieldZone>& GetTraversalZones() const { return TraversalInterruptions; }
 
 private:
     TArray<FRMUCFieldZone> Zones;

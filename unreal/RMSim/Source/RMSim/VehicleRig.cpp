@@ -321,6 +321,12 @@ bool AVehicleRig::GetRosGimbalGeometry(const USceneCaptureComponent2D* Camera,FS
     YawName=YawJoint;PitchName=PitchJoint;PitchMin=P->Lower;PitchMax=P->Upper;return true;
 }
 
+void AVehicleRig::SetWorldGimbalDirection(const FVector& WorldDirUE, bool bEnabled)
+{
+    if (!MujocoDynamics) return;
+    MujocoDynamics->SetWorldGimbalStabilization(bEnabled && bMatchGimbalEnabled, WorldDirUE);
+}
+
 void AVehicleRig::NudgeGimbal(double DeltaYawRad, double DeltaPitchRad,
     double YawFeedforwardRadS, double PitchFeedforwardRadS, double ExpiresWall)
 {

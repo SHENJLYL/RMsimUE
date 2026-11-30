@@ -12,7 +12,10 @@ class FRMUCDartVisual
 {
 public:
     bool Spawn(AActor& Owner, bool bRed);
-    void ShowAt(const FVector& Position, const FVector& Direction, double Now);
+    bool IsPresent() const { return Body.IsValid(); }
+    void ShowStagedAt(const FTransform& Pose);
+    void ShowAt(const FVector& Position, const FVector& Direction, double Now, double BankDeg = 0.);
+    bool GetNoseReplayPose(FVector& Location, FRotator& Rotation) const;
     bool Land(const FHitResult& Contact, double Now);
     void Update(double Now);
     void Finish(double Now);
@@ -33,6 +36,7 @@ private:
     TWeakObjectPtr<UProceduralMeshComponent> Trail;
     TArray<FTrailSample> History;
     FLinearColor TeamColor = FLinearColor::White;
+    FVector ReplayNoseLocal = FVector::ZeroVector;
     double TrailAttachmentX = 0.;
     double LastTrailUpdate = -1.;
     FVector LandingPoint = FVector::ZeroVector;

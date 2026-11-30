@@ -453,6 +453,23 @@ void ARMUCGameReferee::ResetMatch(bool bWithCountdown)
     TeamGold = { FRMUCSupplyRules::InitialGold, FRMUCSupplyRules::InitialGold };
     TeamPurchasedAmmo17mm = {};
     TeamInfantryFreeAmmoClaimed = {};
+    TechCoreRules.Reset();
+    RadarRules.Reset();
+    CommanderDecryptPuzzle.Reset();
+    AerialRules.Reset();
+    if (!bDartOnlyTestMode && GetWorld())
+    {
+        AerialVisuals.Spawn(*GetWorld());
+        AerialVisuals.Sync(AerialRules, 0.0);
+    }
+    RadarScanAccum = 0.0;
+    RadarAiAccum = 0.0;
+    RadarAiDecryptAccum[0] = RadarAiDecryptAccum[1] = 0.0;
+    Heavy42mmMasks = {};
+    HeavySupplyRules = {};
+    TeamPurchasedAmmo42mm = {};
+    TeamAllowance42mm = {};
+    Team42mmShotsFired = {};
     NextInfantryAISeat = 0;
 #if WITH_DEV_AUTOMATION_TESTS
     NextInfantryAIEvidenceAt = 0.;
@@ -464,12 +481,13 @@ void ARMUCGameReferee::ResetMatch(bool bWithCountdown)
             StopInfantryAI(Slot);
             Slot.InfantryAI.Reset(Slot.InfantryAI.CrewIndex, Slot.ProtocolRobotId());
         }
+        Slot.TeamLevelCap = 5;
         Slot.State = {};
         Slot.State.Hp = Slot.MaxHp();
         Slot.State.ProjectileAllowance17mm = Slot.InitialAmmo();
         Slot.State.RemainingGoldCoin = TeamGold[FRMUCFieldRules::Index(Slot.Team)];
         Slot.ContactHold = {};
-        Slot.HighlandTraversal = {};
+        Slot.HighlandTraversal.ResetForNewMatch();
         Slot.PhysicalContacts = {};
         Slot.bSupplyVisualTagVisible = false;
         Slot.SupplyVisualTagExpiry = 0.0;
@@ -478,6 +496,15 @@ void ARMUCGameReferee::ResetMatch(bool bWithCountdown)
     SyncSharedTeamState();
     FieldRules.Reset(FMath::RandBool());
     RuneRules.Reset(static_cast<uint32>(FMath::Rand()));
+#if WITH_DEV_AUTOMATION_TESTS
+    if (!bWithCountdown && FParse::Param(FCommandLine::Get(), TEXT("VisualRuneStationaryProbe")) &&
+        FParse::Param(FCommandLine::Get(), TEXT("VisualRuneLargeProbe")))
+    {
+        MatchElapsedSeconds = 180.;
+        StageRemainSeconds = 240.;
+        RuneRules.AdvanceTo(MatchElapsedSeconds);
+    }
+#endif
     if (RuneClientBridge) RuneClientBridge->BeginRound();
     ClearDartFlights();
     DartTrayFraction[0] = DartTrayFraction[1] = 0.;
@@ -724,6 +751,7 @@ void ARMUCGameReferee::RefreshDynamicMaterials()
         RMUCArmorPresentation::SetPointLight(BaseIndicatorLights[Index].Get(), Color, BaseLevel);
         RMUCArmorPresentation::SetPointLight(BaseGuideLights[Index].Get(), FLinearColor(.035f, 1.f, .12f),
             Base.BaseHp > 0 ? 4.5f : 0.f);
+        FieldVisuals.SetBaseGuideBeaconLit(Site == FieldTeam::Red, Base.BaseHp > 0);
         const bool bDefending = Site == FieldTeam::Red ? RedPoints.bFortress : BluePoints.bFortress;
         const bool bInvading = Site == FieldTeam::Red ? BluePoints.bEnemyFortress : RedPoints.bEnemyFortress;
         ApplyArenaOverlay(ArenaFortressMats[Index], Index == 0 ? FLinearColor(3.2f, 0.4f, 0.3f, 1.0f)
@@ -746,7 +774,8 @@ void ARMUCGameReferee::SetGameProgress(ERMUCGameProgress Progress)
     {
         AVehicleRig* Vehicle = Slot.Vehicle.Get();
         if (!Vehicle) continue;
-        Vehicle->SetMatchControlEnabled(bChassis, bGimbal);
+        const bool bAlive = Slot.State.Hp > 0;
+        Vehicle->SetMatchControlEnabled(bChassis && bAlive, bGimbal && bAlive);
 #if WITH_DEV_AUTOMATION_TESTS
         if (bProbe)
         {
@@ -798,6 +827,16 @@ void ARMUCGameReferee::StepMatchClock(double DeltaSeconds)
             for (int32 T = 0; T < 2; ++T)
                 TeamGold[T] = FMath::Min(9999, TeamGold[T] + Income);
             SyncSharedTeamState();
+        }
+        // RMUC 2027 §5.4.3 Table 5-12: Tech Core continuous 10s coin payout & team level-cap sync
+        const std::array<int, 2> TechPaid = TechCoreRules.Step(RunningTime, MatchElapsedSeconds, TeamGold);
+        if (TechPaid[0] > 0 || TechPaid[1] > 0)
+        {
+            SyncSharedTeamState();
+        }
+        for (FMatchRobotSlot& Slot : MatchRobots)
+        {
+            Slot.TeamLevelCap = TechCoreRules.TeamLevelCap(FRMUCFieldRules::Index(Slot.Team));
         }
         if (StageRemainSeconds <= 0.0)
         {
@@ -864,14 +903,21 @@ void ARMUCGameReferee::AdvanceHudAudio(ERMUCGameProgress PreviousProgress)
 
     const bool bConfirmedHit = Own().TotalHitsLanded > HudAudioHits;
     HudAudioHits = Own().TotalHitsLanded;
-    if (bRunning && bConfirmedHit && MatchElapsedSeconds >= NextHudHitSoundSeconds)
+#if WITH_DEV_AUTOMATION_TESTS
+    static const bool bThermalProofAudio = FParse::Param(FCommandLine::Get(), TEXT("RefereeHudAudioThermalProof"));
+#else
+    constexpr bool bThermalProofAudio = false;
+#endif
+    // Prevent autonomous sentry / AI hit-confirm and overheat cues from leaking into Commander or non-piloted seats.
+    const bool bAllowLocalVehicleHudAudio = IsLocalHumanVehicleSeat() || bThermalProofAudio;
+    if (bAllowLocalVehicleHudAudio && bRunning && bConfirmedHit && MatchElapsedSeconds >= NextHudHitSoundSeconds)
     {
         FRMUCHudAudio::Play(GetWorld(), ERMUCHudAudioCue::Hit);
         NextHudHitSoundSeconds = MatchElapsedSeconds + .075;
     }
 
     const double HeatRatio = Own().BarrelHeat / FMath::Max(1.0, GetOwnHeatLimit());
-    if (!bRunning || !IsOwnAlive() || HeatRatio <= .80)
+    if (!bAllowLocalVehicleHudAudio || !bRunning || !IsOwnAlive() || HeatRatio <= .80)
     {
         NextHudHeatSoundSeconds = 0.0;
     }
@@ -1000,6 +1046,19 @@ bool ARMUCGameReferee::IsChassisPoweredFor(const AVehicleRig* Robot) const
     return Team && Competitor(*Team).Hp > 0 && Competitor(*Team).ChassisPowerCutTimer <= 0.0;
 }
 
+bool ARMUCGameReferee::GetChassisPowerBudgetFor(
+    const AVehicleRig* Robot, double& OutPowerLimitW, double& OutBufferEnergyJ, double& OutMeasuredPowerW) const
+{
+    if (const FMatchRobotSlot* Slot = FindSlot(Robot))
+    {
+        OutPowerLimitW = Slot->PowerLimitW();
+        OutBufferEnergyJ = Slot->State.ChassisBufferEnergyJ;
+        OutMeasuredPowerW = Slot->State.ChassisPowerW;
+        return true;
+    }
+    return false;
+}
+
 bool ARMUCGameReferee::IsSimMatchAutonomyActive(const AVehicleRig* Robot) const
 {
     return bPhysicalMatch && IsRosCompetitor(Robot) &&
@@ -1048,6 +1107,13 @@ void ARMUCGameReferee::RespawnState(FRMUCCompetitorState& Record, int32 MaxHp, b
 void ARMUCGameReferee::RespawnSlot(FMatchRobotSlot& Slot, bool bBuyback)
 {
     RespawnState(Slot.State, Slot.MaxHp(), bBuyback);
+    RadarRules.OnRobotDeathOrRespawn(Slot.Team == FieldTeam::Red, Slot.RobotNumber);
+    if (AVehicleRig* Vehicle = Slot.Vehicle.Get(); IsValid(Vehicle))
+    {
+        const bool bChassis = GameProgress == ERMUCGameProgress::Running;
+        const bool bGimbal = GameProgress != ERMUCGameProgress::NotStart && GameProgress != ERMUCGameProgress::CountDown;
+        Vehicle->SetMatchControlEnabled(bChassis, bGimbal);
+    }
     SyncSharedTeamState();
 }
 
@@ -1159,6 +1225,8 @@ void ARMUCGameReferee::StepRfidAndBuffsSlot(FMatchRobotSlot& Slot, double DeltaS
 {
     auto& Record = Slot.State;
     const FieldTeam Team = Slot.Team;
+    const unsigned TeamIdx = FRMUCFieldRules::Index(Team);
+    Slot.TeamLevelCap = TechCoreRules.TeamLevelCap(TeamIdx);
     const auto& Rune = RuneRules.Get(Team == FieldTeam::Red);
     const auto& Points = Slot.PointEffects;
     const bool bCanGain = Record.Hp > 0 && !Record.IsWeak();
@@ -1167,14 +1235,31 @@ void ARMUCGameReferee::StepRfidAndBuffsSlot(FMatchRobotSlot& Slot, double DeltaS
     Record.EvBigEnergy = Record.EnergyBuffTimer > 0. && Rune.bBig ? 1 : 0;
     Record.BuffRecovery = bCanGain ? Record.OwnLogistics.RecoveryPercent(MatchElapsedSeconds, FieldRules.Get(Team).BaseHp, Points) : 0;
     Record.BuffVulnerability = bCanGain ? Points.VulnerabilityPercent : 0;
-    Record.BuffCooling = Record.EnergyBuffTimer > 0. ? Rune.CoolingMultiplier : 1;
-    Record.BuffDefence = FMath::Max(bCanGain ? Points.DefencePercent : 0, Record.EnergyBuffTimer > 0. ? Rune.DefencePercent : 0);
+    const double RuneCoolingMult = Record.EnergyBuffTimer > 0. ? double(Rune.CoolingMultiplier) : 1.0;
+    const double TraversalCoolingMult = bCanGain ? Slot.HighlandTraversal.EffectiveCoolingMultiplier(MatchElapsedSeconds) : 1.0;
+    Record.BuffCoolingMultiplier = FMath::Max(RuneCoolingMult, TraversalCoolingMult);
+    Record.BuffCooling = static_cast<uint8>(FMath::Max<int32>(1, FMath::RoundToInt(Record.BuffCoolingMultiplier)));
+    const int32 TechCoreDef = TechCoreRules.PermanentDefencePercent(TeamIdx); // Non-field buff: persists even when Weak/respawned
+    Record.BuffDefence = static_cast<uint8>(FMath::Max3<int32>(
+        bCanGain ? Points.DefencePercent : 0,
+        Record.EnergyBuffTimer > 0. ? Rune.DefencePercent : 0,
+        TechCoreDef));
     Record.BuffAttack = Record.EnergyBuffTimer > 0. ? Rune.AttackPercent : 0;
     if (Slot.IsSentry())
     {
         const auto Modifiers = Record.SimStance.Modifiers();
         Record.BuffDefence = FMath::Max<uint8>(Record.BuffDefence, Modifiers.DefenceBonusPercent);
         Record.BuffVulnerability = FMath::Max<uint8>(Record.BuffVulnerability, Modifiers.VulnerabilityBonusPercent);
+    }
+    // RMUC 2027 §5.7.4: Effective opponent radar vulnerability (15/20%, or 30/40% under Double Vuln; 0% if jammed)
+    const bool bSlotRed = (Team == FieldTeam::Red);
+    Record.RadarMarkProgress = RadarRules.EnemyMarkProgress(!bSlotRed, Slot.RobotNumber);
+    const int32 RadarVulnPct = Record.Hp > 0
+        ? RadarRules.EffectiveVulnerabilityOnRobot(bSlotRed, Slot.RobotNumber) : 0;
+    Record.RadarVulnerabilityPercent = static_cast<uint8>(FMath::Clamp(RadarVulnPct, 0, 100));
+    if (RadarVulnPct > 0)
+    {
+        Record.BuffVulnerability = static_cast<uint8>(FMath::Min<int32>(250, int32(Record.BuffVulnerability) + RadarVulnPct));
     }
     Record.bRfidBase = Points.bBase;
     Record.bRfidCentralHighland = Points.bCentralHighland;
@@ -1215,7 +1300,7 @@ void ARMUCGameReferee::StepPowerAndHeatSlot(FMatchRobotSlot& Slot, double DeltaS
     Record.Referee10HzAccum += DeltaSeconds;
     const auto& Points = Slot.PointEffects;
     const double BaseCooling = Slot.BaseCoolingPerSec();
-    const double Cooling = FMath::Max(BaseCooling * FMath::Max<int32>(1, Record.BuffCooling),
+    const double Cooling = FMath::Max(BaseCooling * FMath::Max(1.0, Record.BuffCoolingMultiplier),
         BaseCooling + (Record.IsWeak() ? 0 : Points.FortressCoolingBonus));
     const double PowerLimit = Slot.PowerLimitW();
     while (Record.Referee10HzAccum >= 0.1)
@@ -1284,6 +1369,64 @@ void ARMUCGameReferee::StepPowerAndHeat(FieldTeam Team, double DeltaSeconds)
     if (FMatchRobotSlot* Slot = FindSentrySlot(Team)) StepPowerAndHeatSlot(*Slot, DeltaSeconds);
 }
 
+void ARMUCGameReferee::AwardInfantryExperience(FMatchRobotSlot& Slot, int32 BaseTenths, bool bApplyRuneBonus)
+{
+    if (!Slot.IsInfantry() || BaseTenths <= 0) return;
+    const unsigned TeamIdx = FRMUCFieldRules::Index(Slot.Team);
+    Slot.TeamLevelCap = TechCoreRules.TeamLevelCap(TeamIdx);
+    // RMUC 2027 §5.4.3 p.85: Once a robot reaches the team level cap, it no longer gains XP.
+    if (Slot.Level() >= Slot.TeamLevelCap) return;
+    const int32 TotalTenths = bApplyRuneBonus
+        ? (BaseTenths + RuneRules.AwardExperienceBonus(Slot.Team == FieldTeam::Red, BaseTenths))
+        : BaseTenths;
+    const int32 BeforeMax = Slot.MaxHp();
+    const int32 CapExp = FMatchRobotSlot::ExperienceCapForLevel(Slot.TeamLevelCap);
+    Slot.State.ExperienceTenths = FMath::Min(CapExp, Slot.State.ExperienceTenths + TotalTenths);
+    const int32 MaxHpGain = Slot.MaxHp() - BeforeMax;
+    if (Slot.State.Hp > 0 && MaxHpGain > 0)
+    {
+        Slot.State.Hp = FMath::Min(Slot.MaxHp(), Slot.State.Hp + MaxHpGain);
+    }
+}
+
+void ARMUCGameReferee::SplitInfantryExperience(FieldTeam Team, int32 TotalBaseTenths, bool bApplyRuneBonus)
+{
+    if (TotalBaseTenths <= 0) return;
+    TArray<FMatchRobotSlot*, TInlineAllocator<4>> AliveInfantry;
+    for (FMatchRobotSlot& Slot : MatchRobots)
+    {
+        if (Slot.Team == Team && Slot.IsInfantry() && Slot.State.Hp > 0 && IsValid(Slot.Vehicle.Get()))
+        {
+            AliveInfantry.Add(&Slot);
+        }
+    }
+    if (AliveInfantry.IsEmpty()) return;
+    const int32 TotalTenths = bApplyRuneBonus
+        ? (TotalBaseTenths + RuneRules.AwardExperienceBonus(Team == FieldTeam::Red, TotalBaseTenths))
+        : TotalBaseTenths;
+    const int32 Share = FMath::RoundToInt(double(TotalTenths) / double(AliveInfantry.Num()));
+    for (FMatchRobotSlot* Slot : AliveInfantry)
+    {
+        AwardInfantryExperience(*Slot, Share, false);
+    }
+}
+
+int32 ARMUCGameReferee::ComputeStructureHitDamage(FieldTeam Attacker, FieldTeam Defender, int32 RawDamage, bool bDart) const
+{
+    if (RawDamage <= 0) return 0;
+    if (bDart) return RawDamage;
+    const bool bAtkRed = Attacker == FieldTeam::Red;
+    const bool bDefRed = Defender == FieldTeam::Red;
+    const auto& Attack = RuneRules.Get(bAtkRed);
+    const auto& Defence = RuneRules.Get(bDefRed);
+    const double AttackMultiplier = RuneRules.EffectiveBuffRemaining(bAtkRed) > 0. && Attack.AttackPercent > 0
+        ? Attack.AttackPercent / 100. : 1.;
+    const int32 RuneDefence = RuneRules.EffectiveBuffRemaining(bDefRed) > 0. ? Defence.DefencePercent : 0;
+    const int32 TechCoreDefence = TechCoreRules.PermanentDefencePercent(bDefRed ? 0 : 1);
+    const int32 DefencePercent = FMath::Max(RuneDefence, TechCoreDefence);
+    return FMath::Max(1, FMath::RoundToInt(double(RawDamage) * AttackMultiplier * (1.0 - double(DefencePercent) / 100.0)));
+}
+
 void ARMUCGameReferee::RecordSlotHit(FMatchRobotSlot& Attacker, int32 Damage)
 {
     ++Attacker.State.TotalHitsLanded;
@@ -1329,10 +1472,21 @@ bool ARMUCGameReferee::ApplyRobotDamage(FMatchRobotSlot& Target, FMatchRobotSlot
     Record.bHpDeducedThisStep = true;
     Record.OwnHitHudFlash = bRulePenalty ? 0.30 : 0.55;
     Record.OwnLedFlash = 0.30;
-    if (Attacker) RecordSlotHit(*Attacker, Damage);
+    if (Attacker)
+    {
+        RecordSlotHit(*Attacker, Damage);
+        // RMUC 2027 Table 5-14: +4 XP per damage dealt to enemy robot
+        if (!bDirectDamage && Attacker->IsInfantry())
+        {
+            AwardInfantryExperience(*Attacker, Damage * 40, true);
+        }
+    }
     if (Record.Hp == 0)
     {
-        Target.HighlandTraversal = {};
+        Target.HighlandTraversal.ClearAllOnDeath();
+        RadarRules.OnRobotDeathOrRespawn(Target.Team == FieldTeam::Red, Target.RobotNumber);
+        // RMUC 2027 §5.3.1: Death cancels any pending Remote Heal immediately with NO gold refund.
+        Record.OwnLogistics.DeliverRemoteHeal(MatchElapsedSeconds, false, Target.MaxHp(), Record.Hp);
         Record.BarrelHeat = 0.0;
         Record.ChassisBufferEnergyJ = 60.0;
         Record.OverpowerDamageAccum = 0.0;
@@ -1345,13 +1499,48 @@ bool ARMUCGameReferee::ApplyRobotDamage(FMatchRobotSlot& Target, FMatchRobotSlot
         Record.WeakTimer = 0.0;
         Record.InvulnerableTimer = 0.0;
         Record.BuybackPowerTimer = 0.0;
+        // RMUC 2027 Table 5-14: Robot elimination XP (dart hits use fixed dart XP, no kill bonus)
+        if (!bDartDamage)
+        {
+            const int32 VictimLv = Target.IsSentry() ? 1 : Target.Level();
+            if (Attacker && Attacker->IsInfantry())
+            {
+                const int32 Diff = FMath::Max(0, VictimLv - Attacker->Level());
+                const int32 KillXpTenths = FMath::RoundToInt(500.0 * VictimLv * (1.0 + 0.2 * Diff));
+                AwardInfantryExperience(*Attacker, KillXpTenths, true);
+            }
+            else if (!bRulePenalty)
+            {
+                const FieldTeam Opposing = FRMUCFieldRules::Other(Target.Team);
+                int32 SumExp = 0, Count = 0;
+                for (const FMatchRobotSlot& Mate : MatchRobots)
+                {
+                    if (Mate.Team == Opposing && Mate.IsInfantry() && Mate.State.Hp > 0 && IsValid(Mate.Vehicle.Get()))
+                    {
+                        SumExp += Mate.State.ExperienceTenths;
+                        ++Count;
+                    }
+                }
+                if (Count > 0)
+                {
+                    const int32 AvgLv = FMatchRobotSlot::LevelForExperienceTenths(SumExp / Count,
+                        TechCoreRules.TeamLevelCap(FRMUCFieldRules::Index(Opposing)));
+                    const int32 Diff = FMath::Max(0, VictimLv - AvgLv);
+                    const int32 KillXpTenths = FMath::RoundToInt(500.0 * VictimLv * (1.0 + 0.2 * Diff));
+                    SplitInfantryExperience(Opposing, KillXpTenths, true);
+                }
+            }
+        }
         const FieldTeam SourceTeam = Attacker ? Attacker->Team : FRMUCFieldRules::Other(Target.Team);
         const FString SourceName = bDartDamage ? (SourceTeam == FieldTeam::Red ? TEXT("红方飞镖") : TEXT("蓝方飞镖"))
             : Attacker ? Attacker->DisplayName() : FString(SentryName(SourceTeam));
         PushCombatBroadcast(BroadcastTeam(SourceTeam), SourceName, TEXT("ELIMINATED"),
             BroadcastTeam(Target.Team), Target.DisplayName(), 4.0);
         if (AVehicleRig* Vehicle = Target.Vehicle.Get(); IsValid(Vehicle))
+        {
+            Vehicle->SetMatchControlEnabled(false, false);
             Vehicle->SetContactDrive(0.0, 0.0, true);
+        }
     }
     SyncSharedTeamState();
     return true;
@@ -1432,6 +1621,7 @@ void ARMUCGameReferee::Advance(
     if (!IsRosCompetitor(Rig) && !IsInfantryAiControlledFor(Rig)) SetRosFlywheels(Rig, bFirePressed && bHasMuzzle);
     if (GameProgress == ERMUCGameProgress::Running)
     {
+        StepRadarSystem(Dt);
         for (FMatchRobotSlot& Slot : MatchRobots)
         {
             StepRfidAndBuffsSlot(Slot, Dt);
@@ -1439,6 +1629,7 @@ void ARMUCGameReferee::Advance(
         }
         if (bFirePressed && bHasMuzzle) FireProjectile(MuzzleTransform);
     }
+    StepAerialSystem(Dt);
     StepProjectiles(Dt);
     StepInfantryAI(Dt);
 #if WITH_DEV_AUTOMATION_TESTS
@@ -1446,6 +1637,418 @@ void ARMUCGameReferee::Advance(
 #endif
     AdvanceHudAudio(PreviousProgress);
     StepDynamicArenaAndEnemy(Dt);
+}
+
+bool ARMUCGameReferee::RequestRadarDoubleVulnerability(bool bRed)
+{
+    if (GameProgress != ERMUCGameProgress::Running) return false;
+    if (!RadarRules.TriggerDoubleVulnerability(bRed))
+    {
+        if (bCommanderSeatActive && bRed == bFriendlyRed)
+        {
+            const auto& T = RadarRules.Teams[bRed ? 0 : 1];
+            if (RadarRules.IsDoubleVulnExhausted(bRed))
+            {
+                PushBannerEvent(TEXT("双倍易伤本场额度已耗尽 (2/2)"), 2.4);
+            }
+            else if (T.ActiveDoubleVulnSec > 0.0)
+            {
+                PushBannerEvent(FString::Printf(TEXT("双倍易伤生效中 (剩余 %.1fs · 已用 %d/2)"),
+                    T.ActiveDoubleVulnSec, T.DoubleVulnUsed), 2.2);
+            }
+            else
+            {
+                PushBannerEvent(FString::Printf(TEXT("双倍易伤未就绪 (充能 %.0f/60s · 剩余额度 %d/2)"),
+                    T.DoubleVulnAccumSec, FRMUCRadarRules::MaxDoubleVulnCharges - T.DoubleVulnUsed), 2.2);
+            }
+        }
+        return false;
+    }
+    const auto& T = RadarRules.Teams[bRed ? 0 : 1];
+    const TCHAR* SideCn = bRed ? TEXT("红方雷达") : TEXT("蓝方雷达");
+    const TCHAR* TargetCn = bRed ? TEXT("蓝方全队 (易伤翻倍 30s)") : TEXT("红方全队 (易伤翻倍 30s)");
+    PushCombatBroadcast(bRed ? 1 : -1, SideCn, FString::Printf(TEXT("触发双倍易伤 (%d/2)"), T.DoubleVulnUsed),
+        bRed ? -1 : 1, TargetCn, 4.0);
+    PushBannerEvent(FString::Printf(TEXT("%s 触发双倍易伤 (%d/2)  //  敌方雷达易伤翻倍 30 秒"), SideCn, T.DoubleVulnUsed), 4.0);
+    FRMUCHudAudio::Play(GetWorld(), ERMUCHudAudioCue::Start);
+    return true;
+}
+
+bool ARMUCGameReferee::RequestRadarJammerUpgrade(bool bRed)
+{
+    if (GameProgress != ERMUCGameProgress::Running) return false;
+    if (!RadarRules.UpgradeJammerLevel(bRed))
+    {
+        if (bCommanderSeatActive && bRed == bFriendlyRed)
+        {
+            const auto& T = RadarRules.Teams[bRed ? 0 : 1];
+            PushBannerEvent(T.JammerLevel >= FRMUCRadarRules::MaxJammerLevel
+                ? TEXT("电磁干扰波已达最高等级 Lv.3")
+                : FString::Printf(TEXT("干扰波冷却中 (剩余 %.1fs)"), T.JammerCooldownSec), 2.0);
+        }
+        return false;
+    }
+    const int32 NewLv = RadarRules.Teams[bRed ? 0 : 1].JammerLevel;
+    const bool bSuppressesEnemy = RadarRules.IsRadarSuppressed(!bRed);
+    const TCHAR* SideCn = bRed ? TEXT("红方雷达") : TEXT("蓝方雷达");
+    PushCombatBroadcast(bRed ? 1 : -1, SideCn, FString::Printf(TEXT("电磁干扰波 Lv.%d"), NewLv),
+        bRed ? -1 : 1, bSuppressesEnemy ? TEXT("敌方雷达易伤已被压制") : TEXT("提升信道等级"), 3.2);
+    PushBannerEvent(FString::Printf(TEXT("%s 电磁干扰波升至 Lv.%d%s"), SideCn, NewLv,
+        bSuppressesEnemy ? TEXT("  //  已压制敌方雷达易伤") : TEXT("")), 3.2);
+    return true;
+}
+
+bool ARMUCGameReferee::RequestRadarJammerAction(bool bRed)
+{
+    if (GameProgress != ERMUCGameProgress::Running) return false;
+    const auto& OwnRad = RadarRules.Teams[bRed ? 0 : 1];
+    const auto& OppRad = RadarRules.Teams[bRed ? 1 : 0];
+    // In Commander seat, when opponent holds a suppressing or equal active jammer wave (Lv >= 1),
+    // pressing [J] opens the timed Rhine Lab EM Decryption Puzzle (3 stages x 3 modes) to shatter & flip!
+    const bool bShouldDecrypt = bCommanderSeatActive && bRed == bFriendlyRed &&
+        OppRad.JammerLevel >= 1 && (RadarRules.IsRadarSuppressed(bRed) || OppRad.JammerLevel >= OwnRad.JammerLevel);
+    if (bShouldDecrypt)
+    {
+        if (CommanderDecryptPuzzle.bActive) return false;
+        if (OwnRad.CounterCooldownSec > 0.0)
+        {
+            PushBannerEvent(FString::Printf(TEXT("密钥破译终端冷却中 (剩余 %.1fs)"), OwnRad.CounterCooldownSec), 2.0);
+            return false;
+        }
+        const int32 Stage = FMath::Clamp(OppRad.JammerLevel, 1, 3);
+        const ERMUCDecryptMode Mode = static_cast<ERMUCDecryptMode>(NextDecryptModeCycle % 3);
+        ++NextDecryptModeCycle;
+        const uint32 Seed = static_cast<uint32>(FMath::Rand()) ^ static_cast<uint32>(MatchElapsedSeconds * 1000.0);
+        CommanderDecryptPuzzle.Begin(bRed, Stage, Mode, Seed);
+        return true;
+    }
+    return RequestRadarJammerUpgrade(bRed);
+}
+
+void ARMUCGameReferee::HandleCommanderDecryptOutcome(ERMUCDecryptOutcome Outcome)
+{
+    if (Outcome == ERMUCDecryptOutcome::None || Outcome == ERMUCDecryptOutcome::InProgress) return;
+    const bool bRed = CommanderDecryptPuzzle.bTeamRed;
+    const int32 Stage = CommanderDecryptPuzzle.Stage;
+    const TCHAR* SideCn = bRed ? TEXT("红方指挥官") : TEXT("蓝方指挥官");
+    if (Outcome == ERMUCDecryptOutcome::Solved)
+    {
+        RadarRules.ApplyCounterDecryptionSuccess(bRed);
+        const int32 OwnLv = RadarRules.Teams[bRed ? 0 : 1].JammerLevel;
+        const int32 OppLv = RadarRules.Teams[bRed ? 1 : 0].JammerLevel;
+        PushCombatBroadcast(bRed ? 1 : -1, SideCn, FString::Printf(TEXT("破译 Lv.%d 干扰成功"), Stage),
+            bRed ? -1 : 1, FString::Printf(TEXT("反超压制 (Lv.%d vs Lv.%d)"), OwnLv, OppLv), 4.0);
+        PushBannerEvent(FString::Printf(TEXT("密钥破译成功  //  已击碎敌方 Lv.%d 干扰波并反超压制 (Lv.%d vs Lv.%d)"),
+            Stage, OwnLv, OppLv), 4.0);
+        FRMUCHudAudio::Play(GetWorld(), ERMUCHudAudioCue::Start);
+    }
+    else
+    {
+        RadarRules.ApplyCounterDecryptionFailure(bRed);
+        PushBannerEvent(Outcome == ERMUCDecryptOutcome::FailedAborted
+            ? TEXT("已中止密钥破译  //  破译终端冷却 10 秒")
+            : TEXT("密钥破译超时失败  //  敌方继续压制 (冷却 10 秒)"), 3.0);
+    }
+}
+
+void ARMUCGameReferee::SubmitCommanderDecryptDir(ERMUCDecryptDir Dir)
+{
+    if (!CommanderDecryptPuzzle.bActive) return;
+    HandleCommanderDecryptOutcome(CommanderDecryptPuzzle.InputDir(Dir));
+}
+
+void ARMUCGameReferee::SubmitCommanderDecryptConfirm()
+{
+    if (!CommanderDecryptPuzzle.bActive) return;
+    HandleCommanderDecryptOutcome(CommanderDecryptPuzzle.InputConfirm());
+}
+
+void ARMUCGameReferee::AbortCommanderDecrypt()
+{
+    if (!CommanderDecryptPuzzle.bActive) return;
+    HandleCommanderDecryptOutcome(CommanderDecryptPuzzle.Abort());
+}
+
+ERMUCRadarSampleQuality ARMUCGameReferee::EvaluateRadarLosSample(bool bRadarRed, const AVehicleRig& Target) const
+{
+    const UWorld* World = GetWorld();
+    if (!World) return ERMUCRadarSampleQuality::Miss;
+    const FVector OriginCm = GetRadarStandLocationCm(bRadarRed);
+    const FVector BaseLocCm = Target.GetActorLocation();
+    const FVector ToTarget = (BaseLocCm - OriginCm).GetSafeNormal2D();
+    const FVector RightPerp(-ToTarget.Y, ToTarget.X, 0.0);
+    // 4-point multi-ray body occlusion check (center chest, upper turret, left/right flanks)
+    const FVector SampleTargets[4] = {
+        BaseLocCm + FVector(0.0, 0.0, 38.0),
+        BaseLocCm + FVector(0.0, 0.0, 82.0),
+        BaseLocCm + RightPerp * 26.0 + FVector(0.0, 0.0, 44.0),
+        BaseLocCm - RightPerp * 26.0 + FVector(0.0, 0.0, 44.0)
+    };
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(RMSimRadarLos), false);
+    Params.AddIgnoredActor(this);
+    int32 VisibleRays = 0;
+    for (const FVector& DestCm : SampleTargets)
+    {
+        FHitResult Hit;
+        const bool bBlocked = World->LineTraceSingleByChannel(Hit, OriginCm, DestCm, ECC_Visibility, Params);
+        if (!bBlocked || Hit.GetActor() == &Target)
+        {
+            ++VisibleRays;
+        }
+    }
+    if (VisibleRays == 0) return ERMUCRadarSampleQuality::Miss;
+
+    const double DistM = FVector::Dist(OriginCm, BaseLocCm) * 0.01;
+    const FVector VelCm = Target.GetCommandOriginVelocity();
+    const double SpeedMps = FVector2D(VelCm.X, VelCm.Y).Size() * 0.01;
+    const double YawRate = FMath::Abs(Target.GetMeasuredYawRate());
+
+    // Realistic recognition degradation: partial cover, far distance, high linear speed & gyro spin
+    double VisibilityFrac = double(VisibleRays) / 4.0; // 0.25, 0.50, 0.75, 1.0
+    double QualityScore = VisibilityFrac;
+    if (DistM > 12.0) QualityScore -= FMath::Clamp((DistM - 12.0) / 26.0, 0.0, 0.45);
+    if (SpeedMps > 1.5) QualityScore -= FMath::Clamp((SpeedMps - 1.5) / 5.0, 0.0, 0.35);
+    if (YawRate > 3.5) QualityScore -= FMath::Clamp((YawRate - 3.5) / 11.0, 0.0, 0.32);
+    QualityScore = FMath::Clamp(QualityScore, 0.05, 1.0);
+
+    const double Draw = FMath::FRand();
+    // Heavy partial occlusion (only 1/4 ray peeking) can never be Accurate and frequently drops
+    if (VisibleRays == 1)
+    {
+        return Draw < (QualityScore * 0.85) ? ERMUCRadarSampleQuality::SemiAccurate : ERMUCRadarSampleQuality::Miss;
+    }
+    // High-confidence clear slow/near sight -> mostly Accurate; fast/far/spinning -> SemiAccurate or stochastic Miss
+    const double AccurateProb = (VisibleRays >= 3) ? FMath::Clamp((QualityScore - 0.42) * 1.45, 0.0, 0.92) : 0.0;
+    const double DetectProb = FMath::Clamp(QualityScore * 1.18, 0.18, 0.98);
+    if (Draw < AccurateProb) return ERMUCRadarSampleQuality::Accurate;
+    if (Draw < DetectProb) return ERMUCRadarSampleQuality::SemiAccurate;
+    return ERMUCRadarSampleQuality::Miss;
+}
+
+void ARMUCGameReferee::StepRadarAutoCommander()
+{
+    for (const bool bTeamRed : { true, false })
+    {
+        if (bCommanderSeatActive && bTeamRed == bFriendlyRed) continue;
+        if (bDartOnlyTestMode) continue;
+        const int32 TIdx = bTeamRed ? 0 : 1;
+        const auto& OwnRad = RadarRules.Teams[TIdx];
+        const auto& OppRad = RadarRules.Teams[1 - TIdx];
+        const FieldTeam EnemyTeam = bTeamRed ? FieldTeam::Blue : FieldTeam::Red;
+        const FieldTeam OwnTeam = bTeamRed ? FieldTeam::Red : FieldTeam::Blue;
+
+        // 1. Realistic AI EM Jammer tug-of-war:
+        //    - When suppressed: AI attempts timed counter-decryption (11/14/17s, 75%/55%/40% success).
+        //      If decryption fails (entering counter cooldown) or AI lags behind, AI ALSO steadily climbs
+        //      its own JammerLevel (0->1->2->3) whenever JammerCooldown expires so it never stalls!
+        //    - When not suppressed: AI proactively escalates Lv.1 -> Lv.2 -> Lv.3 across the match
+        //      (whenever radar pressure builds or stage pacing reaches 25s / 70s / 120s) to drive full
+        //      Stage 1 -> Stage 2 -> Stage 3 decryption duels for human commanders.
+        if (RadarRules.IsRadarSuppressed(bTeamRed))
+        {
+            if (OwnRad.CounterCooldownSec <= 0.0)
+            {
+                RadarAiDecryptAccum[TIdx] += 1.0;
+                const int32 OppStage = FMath::Clamp(OppRad.JammerLevel, 1, 3);
+                const double RequiredSec = 8.0 + 3.0 * OppStage;
+                if (RadarAiDecryptAccum[TIdx] >= RequiredSec)
+                {
+                    RadarAiDecryptAccum[TIdx] = 0.0;
+                    const double SuccessProb = (OppStage == 1) ? 0.75 : (OppStage == 2 ? 0.55 : 0.40);
+                    if (FMath::FRand() < SuccessProb)
+                    {
+                        RadarRules.ApplyCounterDecryptionSuccess(bTeamRed);
+                        const TCHAR* SideCn = bTeamRed ? TEXT("红方雷达") : TEXT("蓝方雷达");
+                        PushCombatBroadcast(bTeamRed ? 1 : -1, SideCn, FString::Printf(TEXT("破译 Lv.%d 干扰成功"), OppStage),
+                            bTeamRed ? -1 : 1, TEXT("已反超压制敌方雷达"), 3.5);
+                        if (bCommanderSeatActive)
+                        {
+                            PushBannerEvent(FString::Printf(TEXT("警告: %s 破译了你的干扰波  //  按 [J] 立即反破译!"), SideCn), 3.8);
+                        }
+                    }
+                    else
+                    {
+                        RadarRules.ApplyCounterDecryptionFailure(bTeamRed);
+                        // Fallback steady climb after a failed decryption so AI keeps applying pressure
+                        if (OwnRad.JammerLevel < FRMUCRadarRules::MaxJammerLevel && OwnRad.JammerCooldownSec <= 0.0)
+                        {
+                            RequestRadarJammerUpgrade(bTeamRed);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                RadarAiDecryptAccum[TIdx] = 0.0;
+                if (OwnRad.JammerLevel < FRMUCRadarRules::MaxJammerLevel && OwnRad.JammerCooldownSec <= 0.0)
+                {
+                    RequestRadarJammerUpgrade(bTeamRed);
+                }
+            }
+        }
+        else
+        {
+            RadarAiDecryptAccum[TIdx] = 0.0;
+            if (OwnRad.JammerLevel < FRMUCRadarRules::MaxJammerLevel && OwnRad.JammerCooldownSec <= 0.0)
+            {
+                bool bRadarPressure = false;
+                for (const FMatchRobotSlot& Slot : MatchRobots)
+                {
+                    if (Slot.State.Hp <= 0) continue;
+                    if (Slot.Team == OwnTeam && RadarRules.EnemyMarkProgress(!bTeamRed, Slot.RobotNumber) >= 60.0)
+                    {
+                        bRadarPressure = true;
+                        break;
+                    }
+                    if (Slot.Team == EnemyTeam && RadarRules.EnemyMarkProgress(bTeamRed, Slot.RobotNumber) >= 80.0)
+                    {
+                        bRadarPressure = true;
+                        break;
+                    }
+                }
+                const double EscalateAtSec = 25.0 + OwnRad.JammerLevel * 45.0;
+                const double ForceAtSec = 45.0 + OwnRad.JammerLevel * 55.0;
+                if ((bRadarPressure && MatchElapsedSeconds >= EscalateAtSec) ||
+                    MatchElapsedSeconds >= ForceAtSec)
+                {
+                    RequestRadarJammerUpgrade(bTeamRed);
+                }
+            }
+        }
+
+        // 2. Double Vulnerability: trigger at combat peaks when enemy is marked and our radar is not suppressed
+        if (OwnRad.DoubleVulnCharges > 0 && OwnRad.ActiveDoubleVulnSec <= 0.0 && !RadarRules.IsRadarSuppressed(bTeamRed))
+        {
+            int32 MarkedAliveEnemies = 0;
+            bool bMarkedEnemyInCombat = false;
+            for (const FMatchRobotSlot& Slot : MatchRobots)
+            {
+                if (Slot.Team != EnemyTeam || Slot.State.Hp <= 0) continue;
+                if (RadarRules.IsEnemyMarkedOnMinimap(bTeamRed, Slot.RobotNumber))
+                {
+                    ++MarkedAliveEnemies;
+                    if (!Slot.State.OwnLogistics.IsOutOfCombat(MatchElapsedSeconds))
+                    {
+                        bMarkedEnemyInCombat = true;
+                    }
+                }
+            }
+            if (MarkedAliveEnemies >= 2 || (MarkedAliveEnemies >= 1 && (bMarkedEnemyInCombat || StageRemainSeconds <= 75.0)))
+            {
+                RequestRadarDoubleVulnerability(bTeamRed);
+            }
+        }
+    }
+}
+
+void ARMUCGameReferee::StepRadarSystem(double DeltaSeconds)
+{
+    if (DeltaSeconds <= 0.0) return;
+
+    if (CommanderDecryptPuzzle.bActive)
+    {
+        HandleCommanderDecryptOutcome(CommanderDecryptPuzzle.Step(DeltaSeconds));
+    }
+
+    RadarScanAccum += DeltaSeconds;
+    while (RadarScanAccum >= 0.5)
+    {
+        RadarScanAccum -= 0.5;
+        for (const FMatchRobotSlot& Slot : MatchRobots)
+        {
+            const AVehicleRig* Vehicle = Slot.Vehicle.Get();
+            if (!IsValid(Vehicle) || Slot.State.Hp <= 0) continue;
+            const bool bSlotRed = (Slot.Team == FieldTeam::Red);
+            const bool bAttackerRed = !bSlotRed;
+            const ERMUCRadarSampleQuality EnemyQ = EvaluateRadarLosSample(bAttackerRed, *Vehicle);
+            const bool bNewlyMarked = RadarRules.RecordSample(bAttackerRed, true, Slot.RobotNumber, EnemyQ);
+            if (bNewlyMarked && (bAttackerRed == bFriendlyRed || bCommanderSeatActive))
+            {
+                const TCHAR* SideCn = bAttackerRed ? TEXT("红方雷达") : TEXT("蓝方雷达");
+                PushCombatBroadcast(bAttackerRed ? 1 : -1, SideCn, TEXT("锁定标记 (+15% 易伤)"),
+                    bSlotRed ? 1 : -1, Slot.DisplayName(), 3.0);
+            }
+            const ERMUCRadarSampleQuality FriendlyQ = EvaluateRadarLosSample(bSlotRed, *Vehicle);
+            RadarRules.RecordSample(bSlotRed, false, Slot.RobotNumber, FriendlyQ);
+        }
+    }
+
+    bool bRedEffective = false;
+    bool bBlueEffective = false;
+    for (const FMatchRobotSlot& Slot : MatchRobots)
+    {
+        if (Slot.State.Hp <= 0 || !IsValid(Slot.Vehicle.Get())) continue;
+        const bool bSlotRed = (Slot.Team == FieldTeam::Red);
+        if (RadarRules.EffectiveVulnerabilityOnRobot(bSlotRed, Slot.RobotNumber) > 0)
+        {
+            if (bSlotRed) bBlueEffective = true;
+            else bRedEffective = true;
+        }
+    }
+    RadarRules.Step(DeltaSeconds, bRedEffective, bBlueEffective);
+
+    RadarAiAccum += DeltaSeconds;
+    if (RadarAiAccum >= 1.0)
+    {
+        RadarAiAccum -= 1.0;
+        StepRadarAutoCommander();
+    }
+}
+
+void ARMUCGameReferee::StepAerialSystem(double DeltaSeconds)
+{
+    if (bDartOnlyTestMode || DeltaSeconds <= 0.0) return;
+    if (!AerialVisuals.IsSpawned() && GetWorld())
+    {
+        AerialVisuals.Spawn(*GetWorld());
+    }
+
+    const auto& RedSite = FieldRules.Get(FieldTeam::Red);
+    const auto& BlueSite = FieldRules.Get(FieldTeam::Blue);
+    FRMUCAerialFieldTargets Targets;
+    Targets.bRedOutpostAlive = RedSite.OutpostHp > 0;
+    Targets.bBlueOutpostAlive = BlueSite.OutpostHp > 0;
+    Targets.bRedBaseProtected = FieldRules.BaseProtected(FieldTeam::Red);
+    Targets.bBlueBaseProtected = FieldRules.BaseProtected(FieldTeam::Blue);
+    Targets.bRedBaseAlive = RedSite.BaseHp > 0;
+    Targets.bBlueBaseAlive = BlueSite.BaseHp > 0;
+
+    std::array<FRMUCAerialImpactEvent, 8> Impacts{};
+    int32 ImpactCount = 0;
+    std::array<FRMUCAerialPenaltyEvent, 8> Penalties{};
+    int32 PenaltyCount = 0;
+
+    AerialRules.Step(DeltaSeconds, GameProgress == ERMUCGameProgress::Running, Targets,
+        Impacts, ImpactCount, Penalties, PenaltyCount);
+
+    for (int32 K = 0; K < ImpactCount; ++K)
+    {
+        const FRMUCAerialImpactEvent& Ev = Impacts[K];
+        const int32 Applied = ApplyFieldStructureHit(!Ev.bAttackerRed, Ev.bHitOutpost, Ev.bAttackerRed, Ev.RawDamage, false);
+        if (Applied > 0)
+        {
+            const FString DroneTag = FString::Printf(TEXT("%s空中 #%d"),
+                Ev.bAttackerRed ? TEXT("红方") : TEXT("蓝方"), Ev.DroneIndex + 1);
+            const FString TargetTag = FString::Printf(TEXT("%s%s"),
+                Ev.bAttackerRed ? TEXT("蓝方") : TEXT("红方"),
+                Ev.bHitOutpost ? TEXT("前哨站中部装甲") : TEXT("基地装甲模块"));
+            PushCombatBroadcast(Ev.bAttackerRed ? 1 : -1, DroneTag,
+                FString::Printf(TEXT("俯冲冲击 (-%d)"), Applied),
+                Ev.bAttackerRed ? -1 : 1, TargetTag, 3.5);
+        }
+    }
+
+    for (int32 K = 0; K < PenaltyCount; ++K)
+    {
+        const FRMUCAerialPenaltyEvent& P = Penalties[K];
+        const FString DroneTag = FString::Printf(TEXT("%s空中 #%d"),
+            P.bTeamRed ? TEXT("红方") : TEXT("蓝方"), P.DroneIndex + 1);
+        PushCombatBroadcast(P.bTeamRed ? 1 : -1, DroneTag,
+            P.bIsR48OutOfBounds ? TEXT("R48 越界红牌停飞") : TEXT("R49 坠毁停飞"),
+            0, TEXT("本场禁飞"), 4.0);
+    }
+
+    AerialVisuals.Sync(AerialRules, MatchElapsedSeconds);
 }
 
 FString ARMUCGameReferee::CompactStatusText() const
@@ -1761,6 +2364,18 @@ bool ARMUCGameReferee::DrawDartBlackout(AHUD* Hud, UCanvas* Canvas) const
 {
     const double Remaining = GetOwnDartBlackoutRemaining();
     if (Remaining <= 0. || !Hud || !Canvas) return false;
+    // Unified Rhine Lab blackout for Commander, Infantry & Sentry:
+    // keep Rhine Lab UI visible, paint retro TV snow behind it, mark minimap offline & hide robot HP.
+    // Off-field Radar High Stand ([4]) simulates an independent physical radar station camera, so it is NOT snowed out.
+    if (bUseRhineLab3DHud || bCommanderSeatActive || bDartOnlyTestMode)
+    {
+        const bool bIndependentRadarStand = bCommanderSeatActive && CommanderCameraLabel.Contains(TEXT("雷达高台"));
+        if (!bIndependentRadarStand)
+        {
+            DrawDartBlackoutSnow(Hud, Canvas, Remaining);
+        }
+        return false;
+    }
     if (Rhine3DHud.IsValid()) Rhine3DHud->SetEnabled(GetWorld(), false);
     const FVector2D Viewport(Canvas->SizeX, Canvas->SizeY);
     const FBox2D Map = DartBlackoutMapBounds(Viewport);
@@ -1868,12 +2483,16 @@ void ARMUCGameReferee::DrawTacticalMinimap(AHUD* Hud, UCanvas* Canvas, float X, 
         DrawArcLine(Hud, C, 24.0f * S, 0, 360, Srgb(82, 255, 165, 220), 2.0f * S, 24);
     }
 
-    // Live circular numbered markers for all spawned robots (S7 / I3 / I4)
+    // Live circular numbered markers for spawned robots (Infantry/Sentry HUD hides unmarked enemies until radar marks P >= 100)
+    const FieldTeam OwnTeamForMap = FriendlyTeam();
     for (int32 Idx = MatchRobots.Num() - 1; Idx >= 0; --Idx)
     {
         const FMatchRobotSlot& Slot = MatchRobots[Idx];
         const AVehicleRig* Vehicle = Slot.Vehicle.Get();
         if (!IsValid(Vehicle)) continue;
+        const bool bEnemyRadarMarked = (Slot.Team != OwnTeamForMap) &&
+            RadarRules.IsEnemyMarkedOnMinimap(bFriendlyRed, Slot.RobotNumber);
+        if (!bCommanderSeatActive && !bDartOnlyTestMode && Slot.Team != OwnTeamForMap && !bEnemyRadarMarked) continue;
         const bool bIsSelf = (Idx == 0);
         const bool bIsRed = (Slot.Team == FieldTeam::Red);
         const FVector Pos = UeCmToRosMeters(Vehicle->GetActorLocation());
@@ -1921,6 +2540,7 @@ void ARMUCGameReferee::DrawTacticalMinimap(AHUD* Hud, UCanvas* Canvas, float X, 
 void ARMUCGameReferee::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
     ClearDartFlights();
+    AerialVisuals.Destroy();
     RuneClientBridge.Reset();
     if (Rhine3DHud.IsValid())
     {
@@ -1984,7 +2604,7 @@ FClientRuneStatus ClientRuneStatus(const FRMUCRuneRules& Rules, ERMUCGameProgres
 }
 } // namespace RmUi
 
-void ARMUCGameReferee::DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS) const
+void ARMUCGameReferee::DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS, bool bManualAimLocked) const
 {
     using namespace RmUi;
     if (!Hud || !Canvas) return;
@@ -2006,7 +2626,12 @@ void ARMUCGameReferee::DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS)
 
     if (bUseRhineLab3DHud)
     {
-        DrawRhineLab3DHud(Hud, Canvas, GyroRadS);
+        if (!bCommanderSeatActive && !bDartOnlyTestMode && IsFpvVideoCut())
+        {
+            // Overheat FPV video cut (§5.1.3): full-screen retro TV snow static behind Rhine Lab UI.
+            DrawDartBlackoutSnow(Hud, Canvas, 0.0);
+        }
+        DrawRhineLab3DHud(Hud, Canvas, GyroRadS, bManualAimLocked);
         return;
     }
     else if (Rhine3DHud.IsValid())
@@ -2622,8 +3247,9 @@ void ARMUCGameReferee::DrawMatchHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS)
     const unsigned OwnIndex = FRMUCFieldRules::Index(FriendlyTeam());
     const auto EnemyTeam = FRMUCFieldRules::Other(FriendlyTeam());
     const unsigned EnemyIndex = FRMUCFieldRules::Index(EnemyTeam);
-    const auto& OwnPoints = FieldPointEffects[OwnIndex];
-    const auto& OwnContacts = FieldPhysicalContacts[OwnIndex];
+    // Use per-slot PointEffects/Contacts so autonomous sentry buffs never leak into human seats on 2D HUD.
+    const auto& OwnPoints = OwnSlot() ? OwnSlot()->PointEffects : FieldPointEffects[OwnIndex];
+    const auto& OwnContacts = OwnSlot() ? OwnSlot()->PhysicalContacts : FieldPhysicalContacts[OwnIndex];
     if (OwnPoints.bFortress) Badges += FString::Printf(TEXT("[FORTRESS  %d RESERVE] "),
         Own().OwnLogistics.FortressReserve(OwnPoints));
     else if (OwnPoints.bEnemyFortress)
@@ -2760,8 +3386,11 @@ TSharedRef<FJsonObject> ARMUCGameReferee::StateFor(const AVehicleRig* Robot) con
     auto BF = MakeShared<FJsonObject>();
     BF->SetNumberField(TEXT("recovery_buff"), View.BuffRecovery);
     BF->SetNumberField(TEXT("cooling_buff"), View.BuffCooling);
+    BF->SetNumberField(TEXT("cooling_buff_multiplier"), View.BuffCoolingMultiplier);
     BF->SetNumberField(TEXT("defence_buff"), View.BuffDefence);
     BF->SetNumberField(TEXT("vulnerability_buff"), View.BuffVulnerability);
+    BF->SetNumberField(TEXT("radar_mark_progress"), View.RadarMarkProgress);
+    BF->SetNumberField(TEXT("radar_vulnerability_buff"), View.RadarVulnerabilityPercent);
     BF->SetNumberField(TEXT("attack_buff"), View.BuffAttack);
     BF->SetNumberField(TEXT("remaining_energy"), View.BuffRemainingEnergy);
     Root->SetObjectField(TEXT("buff"), BF);
@@ -2807,7 +3436,7 @@ TSharedRef<FJsonObject> ARMUCGameReferee::StateFor(const AVehicleRig* Robot) con
 // RHINE LAB TRANSPARENT SCI-FI 3D HUD BRIDGE -> GPU SBackgroundBlur + 3D SLATE RIG
 // Toggle live at runtime with F11 (Default ON) | Test Console: F10
 // =============================================================================
-void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS) const
+void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double GyroRadS, bool bManualAimLocked) const
 {
     UWorld* World = GetWorld();
     if (!World) return;
@@ -2934,7 +3563,18 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
     St.OwnMaxHp = GetOwnMaxHp();
     St.OwnRobotNumber = PrimaryRobotNumber;
     St.OwnLevel = OwnSlot() ? OwnSlot()->Level() : 1;
+    St.OwnTeamLevelCap = GetTeamLevelCap(bFriendlyRed);
     St.OwnExperienceTenths = Own().ExperienceTenths;
+    St.RedGold = TeamGold[0];
+    St.BlueGold = TeamGold[1];
+    St.RedTechCoreLevel = TechCoreRules.Get(0).MaxCompletedLevel;
+    St.BlueTechCoreLevel = TechCoreRules.Get(1).MaxCompletedLevel;
+    St.RedTechCoreCoinsPer10s = TechCoreRules.Get(0).CoinsPer10s;
+    St.BlueTechCoreCoinsPer10s = TechCoreRules.Get(1).CoinsPer10s;
+    St.RedTeamLevelCap = TechCoreRules.TeamLevelCap(0);
+    St.BlueTeamLevelCap = TechCoreRules.TeamLevelCap(1);
+    St.RedPermanentDefencePct = TechCoreRules.PermanentDefencePercent(0);
+    St.BluePermanentDefencePct = TechCoreRules.PermanentDefencePercent(1);
     St.bOwnAlive = IsOwnAlive();
     St.Ammo17mm = Own().ProjectileAllowance17mm;
     St.MuzzleSpeedMs = static_cast<float>(LaunchSpeedCmS * 0.01);
@@ -2947,19 +3587,12 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
     St.GimbalPitchRad = static_cast<float>(GimPitch);
     St.GyroRadS       = static_cast<float>(GyroRadS);
 
-    bool bLocked = false;
-    if (APlayerController* PC = World->GetFirstPlayerController())
-    {
-        if (PC->IsInputKeyDown(EKeys::RightMouseButton) || PC->IsInputKeyDown(EKeys::Q)) bLocked = true;
-    }
-    if (EnemyRig && Rig && IsValid(EnemyRig) && IsValid(Rig))
-    {
-        const FVector Diff = EnemyRig->GetActorLocation() - Rig->GetActorLocation();
-        St.LockTargetDistM = static_cast<float>(Diff.Size() * 0.01);
-        if (FVector::DotProduct(Diff.GetSafeNormal(), Rig->GetActorForwardVector()) > 0.988f) bLocked = true;
-    }
-    St.bAutoAimLocked = bLocked;
-    St.LockTargetLabel = bFriendlyRed ? TEXT("BLUE-07") : TEXT("RED-07");
+    // Only reflect genuine local human vehicle manual-aim vision lock; never leak autonomous sentry
+    // pre-aim/lock or ground-truth EnemyRig dot-product checks into human seats.
+    const bool bShowLocalAutoAim = IsLocalHumanVehicleSeat() && bManualAimLocked;
+    St.bAutoAimLocked = bShowLocalAutoAim;
+    St.LockTargetDistM = 0.0f;
+    St.LockTargetLabel = bShowLocalAutoAim ? TEXT("ARMOR-LOCK") : FString();
 
     St.TotalShotsFired = Own().TotalShotsFired;
     St.OwnHitFlash     = static_cast<float>(Own().OwnHitHudFlash);
@@ -2994,12 +3627,71 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
     const auto EnemyTeam = FRMUCFieldRules::Other(OwnTeam);
     const unsigned OwnIndex = FRMUCFieldRules::Index(OwnTeam);
     const unsigned EnemyIndex = FRMUCFieldRules::Index(EnemyTeam);
+    const bool bShowLocalVehicleBuffs = !bCommanderSeatActive && !bDartOnlyTestMode &&
+        (!bPhysicalMatch || IsLocalHumanVehicleSeat());
+
+    // Populate Rhine Lab custom Commander / Dart-Only Console fields
+    St.bCommanderMode = (bCommanderSeatActive || bDartOnlyTestMode);
+    St.bDartOnlyMode = bDartOnlyTestMode;
+
+    if (!bShowLocalVehicleBuffs)
+    {
+        // Strictly prevent autonomous sentry hit/buff/zone UI from leaking into Commander or non-piloted seats.
+        St.OwnHitFlash = 0.0f;
+        St.HitConfirmFlash = 0.0f;
+        St.bBuffHeal = false;
+        St.bBuffArmor = false;
+        St.bBuffCooling = false;
+        St.bBuffPower = false;
+        St.ZoneStatusText.Reset();
+        St.TraversalBuffText.Reset();
+    }
+    else
+    {
     const auto& OwnPoints = OwnSlot() ? OwnSlot()->PointEffects : FieldPointEffects[OwnIndex];
     const auto& OwnContacts = OwnSlot() ? OwnSlot()->PhysicalContacts : FieldPhysicalContacts[OwnIndex];
     St.bBuffHeal    = (Own().BuffRecovery > 0);
     St.bBuffArmor   = (Own().BuffDefence > 0);
-    St.bBuffCooling = (Own().BuffCooling > 1) || (OwnPoints.FortressCoolingBonus > 0);
+    St.bBuffCooling = (Own().BuffCoolingMultiplier > 1.05) || (OwnPoints.FortressCoolingBonus > 0);
     St.bBuffPower   = (Own().EnergyBuffTimer > 0.0);
+    St.BuffRecoveryPct = Own().BuffRecovery;
+    St.BuffDefencePct  = Own().BuffDefence;
+    St.BuffCoolingMult = static_cast<float>(Own().BuffCoolingMultiplier);
+    St.FortressCoolingBonus = OwnPoints.FortressCoolingBonus;
+    St.RemoteHealCost = FRMUCSupplyRules::RemoteHealCost(MatchElapsedSeconds);
+    St.bRemoteHealAvailable = St.bOwnAlive &&
+        Own().OwnLogistics.CheckRemoteHeal(true, TeamGold[OwnIndex], MatchElapsedSeconds) == FRMUCSupplyRules::EPurchase::Accepted;
+    St.bRemoteHealPending = Own().OwnLogistics.HasPendingRemoteHeal();
+    St.RemoteHealRemainS = static_cast<float>(Own().OwnLogistics.PendingRemoteHealRemaining(MatchElapsedSeconds));
+
+    if (const FMatchRobotSlot* Self = OwnSlot(); Self && St.bOwnAlive && Self->HighlandTraversal.HasEffect(MatchElapsedSeconds))
+    {
+        const bool bStacked = Self->HighlandTraversal.HasStackedDefence(MatchElapsedSeconds);
+        const double DefRem = Self->HighlandTraversal.DefenceRemaining(MatchElapsedSeconds);
+        const double CoolRem = Self->HighlandTraversal.CoolingRemaining(MatchElapsedSeconds);
+        St.bTraversalStacked = bStacked;
+        St.bTraversalCooling = CoolRem > 0.01;
+        if (bStacked && CoolRem > 0.01)
+        {
+            St.TraversalBuffText = FString::Printf(TEXT("双地形跨越叠加 // 防御 -50%% %.1fs · 1.5x冷却 %.0fs"), DefRem, CoolRem);
+        }
+        else if (bStacked)
+        {
+            St.TraversalBuffText = FString::Printf(TEXT("双地形跨越叠加 // 防御 -50%% · 剩余 %.1fs"), DefRem);
+        }
+        else if (CoolRem > 0.01)
+        {
+            St.TraversalBuffText = FString::Printf(TEXT("穿越隧道增益 // 1.5x 热量冷却 · 剩余 %.0fs"), CoolRem);
+        }
+        else if (DefRem > 0.01)
+        {
+            const TCHAR* KindLabel = Self->HighlandTraversal.RemainingOf(ERMUCTerrainBuffKind::LeapTunnel, MatchElapsedSeconds) > 0.01
+                ? TEXT("跨越隧道")
+                : (Self->HighlandTraversal.RemainingOf(ERMUCTerrainBuffKind::Road, MatchElapsedSeconds) > 0.01
+                    ? TEXT("公路跨越") : TEXT("高地跨越"));
+            St.TraversalBuffText = FString::Printf(TEXT("%s增益 // 防御 -25%% · 剩余 %.1fs"), KindLabel, DefRem);
+        }
+    }
 
     if (OwnPoints.bFortress)
     {
@@ -3055,10 +3747,133 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
             : TEXT("前哨站增益点  //  参与阵地争夺");
         St.bZoneStatusLocked = false;
     }
+    } // end bShowLocalVehicleBuffs
 
     St.BannerEventText  = BannerEventText;
     St.BannerEventTimer = static_cast<float>(BannerEventTimer);
     St.BroadcastFeed    = StructuredBroadcasts;
+    const double BlackoutRem = GetOwnDartBlackoutRemaining();
+    St.bDartBlackoutActive = BlackoutRem > 0.0;
+    St.DartBlackoutRemainS = static_cast<float>(BlackoutRem);
+    if (St.bCommanderMode)
+    {
+        const auto& OwnDartSt = bFriendlyRed ? RedDart : BlueDart;
+        const auto& OwnFlight = DartFlights[bFriendlyRed ? 0 : 1];
+        St.CommanderCameraLabel = CommanderCameraLabel;
+        const TCHAR* GateCn = OwnDartSt.State() == ERMUCDartState::Open ? TEXT("已开启")
+            : (OwnDartSt.State() == ERMUCDartState::Opening ? TEXT("开启中")
+            : (OwnDartSt.State() == ERMUCDartState::Closing ? TEXT("关闭中")
+            : (OwnDartSt.State() == ERMUCDartState::Cooldown ? TEXT("冷却中") : TEXT("已关闭"))));
+        St.CommanderGateText = FString::Printf(TEXT("%s (%.0f%%)"), GateCn, OwnDartSt.GateOpenFraction() * 100.0);
+        const TCHAR* TargetCn = OwnDartSt.Target() == ERMUCDartTarget::Outpost ? TEXT("前哨站 (1000)")
+            : (OwnDartSt.Target() == ERMUCDartTarget::FixedBase ? TEXT("基地固定目标 (200)")
+            : (OwnDartSt.Target() == ERMUCDartTarget::RandomFixedBase ? TEXT("基地随机固定目标 (300)")
+            : (OwnDartSt.Target() == ERMUCDartTarget::RandomMovingBase ? TEXT("基地随机移动目标 (800)") : TEXT("基地末端移动目标 (1250)"))));
+        St.CommanderTargetText = TargetCn;
+        St.CommanderLaserFilterText = OwnFlight.LaserFilterLabel;
+        St.CommanderLaserSlantM = static_cast<float>(OwnFlight.LaserSlantDistM);
+        St.CommanderDartPullPct = static_cast<float>(OwnFlight.TargetPullFraction);
+        St.CommanderDartYawDeg = static_cast<float>(OwnFlight.CurrentYawOffsetDeg);
+        St.CommanderDartSpeedMps = static_cast<float>(OwnFlight.PlannedLaunchSpeedMps);
+        St.CommanderDartsRemaining = OwnDartSt.DartsRemaining();
+        St.bCommanderGuidanceLocked = OwnFlight.PhysicsState.bGuidanceLocked;
+        St.CommanderRudderDeg = static_cast<float>(OwnFlight.PhysicsState.RudderAngleDeg);
+        St.CommanderLastShotText = OwnFlight.TotalShotsFired == 0
+            ? TEXT("尚无发射记录")
+            : FString::Printf(TEXT("%s | dY %+.1fcm dZ %+.1fcm | 命中 %d/%d"),
+                OwnFlight.bLastShotHit ? TEXT("命中") : TEXT("脱靶"),
+                OwnFlight.LastImpactErrorCm.Y, OwnFlight.LastImpactErrorCm.Z,
+                OwnFlight.TotalShotsHit, OwnFlight.TotalShotsFired);
+        St.CommanderFriendlyRows.Reset();
+        int32 KeyNum = 1;
+        static constexpr int32 RowOrder[3] = { 7, 3, 4 };
+        for (int32 WantedNum : RowOrder)
+        {
+            for (const FMatchRobotSlot& Slot : MatchRobots)
+            {
+                if (Slot.Team != OwnTeam || Slot.RobotNumber != WantedNum) continue;
+                const TCHAR* RoleCn = Slot.RobotNumber == 7 ? TEXT("S7 哨兵")
+                    : (Slot.RobotNumber == 3 ? TEXT("I3 步兵") : TEXT("I4 步兵"));
+                St.CommanderFriendlyRows.Add(FString::Printf(TEXT("[%d] %s  HP %3d/%3d  弹量 %3d"),
+                    KeyNum++, RoleCn, Slot.State.Hp, Slot.MaxHp(), Slot.State.ProjectileAllowance17mm));
+                break;
+            }
+        }
+    }
+
+    // RMUC 2027 §5.7.4 Game-ified Radar HUD Telemetry
+    {
+        const auto& OwnRad = RadarRules.Teams[bFriendlyRed ? 0 : 1];
+        const auto& EnemyRad = RadarRules.Teams[bFriendlyRed ? 1 : 0];
+        St.bCommanderRadarStandView = St.bCommanderMode && CommanderCameraLabel.Contains(TEXT("雷达高台"));
+        St.FriendlyRadarDoubleVulnCharges = OwnRad.DoubleVulnCharges;
+        St.FriendlyRadarDoubleVulnUsed = OwnRad.DoubleVulnUsed;
+        St.FriendlyRadarDoubleVulnEarned = OwnRad.TotalDoubleVulnEarned;
+        St.bFriendlyRadarDoubleVulnExhausted = RadarRules.IsDoubleVulnExhausted(bFriendlyRed);
+        St.FriendlyRadarDoubleVulnAccumS = static_cast<float>(OwnRad.DoubleVulnAccumSec);
+        St.FriendlyRadarDoubleVulnActiveS = static_cast<float>(OwnRad.ActiveDoubleVulnSec);
+        St.FriendlyRadarJammerLevel = OwnRad.JammerLevel;
+        St.FriendlyRadarJammerCooldownS = static_cast<float>(OwnRad.JammerCooldownSec);
+        St.FriendlyRadarCounterCooldownS = static_cast<float>(OwnRad.CounterCooldownSec);
+        St.EnemyRadarJammerLevel = EnemyRad.JammerLevel;
+        St.EnemyRadarDoubleVulnActiveS = static_cast<float>(EnemyRad.ActiveDoubleVulnSec);
+        St.bFriendlyRadarSuppressed = RadarRules.IsRadarSuppressed(bFriendlyRed);
+        St.bEnemyRadarSuppressed = RadarRules.IsRadarSuppressed(!bFriendlyRed);
+        St.OwnEnemyRadarMarkProgress = static_cast<float>(Own().RadarMarkProgress);
+        St.OwnRadarVulnPct = Own().RadarVulnerabilityPercent;
+        St.bDecryptActive = St.bCommanderMode && CommanderDecryptPuzzle.bActive;
+        if (St.bDecryptActive)
+        {
+            const auto& Pz = CommanderDecryptPuzzle;
+            St.DecryptStage = Pz.Stage;
+            St.DecryptMode = static_cast<int32>(Pz.Mode);
+            St.DecryptTimeRemainS = static_cast<float>(Pz.TimeRemainSec);
+            St.DecryptTimeLimitS = static_cast<float>(Pz.TimeLimitSec);
+            St.DecryptErrorFlashS = static_cast<float>(Pz.ErrorFlashSec);
+            St.DecryptSeqLen = Pz.SeqLen;
+            St.DecryptSeqIndex = Pz.SeqIndex;
+            St.DecryptSeqArrows.SetNum(Pz.SeqLen);
+            St.DecryptSeqInverted.SetNum(Pz.SeqLen);
+            for (int32 K = 0; K < Pz.SeqLen; ++K)
+            {
+                St.DecryptSeqArrows[K] = Pz.SeqArrows[K];
+                St.DecryptSeqInverted[K] = Pz.SeqInverted[K] ? 1 : 0;
+            }
+            St.DecryptPhaseNeeded = Pz.PhaseLayersNeeded;
+            St.DecryptPhaseLocked = Pz.PhaseLayersLocked;
+            St.DecryptPhaseCursor = static_cast<float>(Pz.PhaseCursor);
+            St.DecryptPhaseWinCenter = static_cast<float>(Pz.PhaseWindowCenter);
+            St.DecryptPhaseWinWidth = static_cast<float>(Pz.PhaseWindowWidth);
+            St.DecryptFreqCount = Pz.FreqCount;
+            St.DecryptFreqMaxLevel = Pz.FreqMaxLevel;
+            St.DecryptFreqSelected = Pz.FreqSelected;
+            St.bDecryptFreqRequiresConfirm = Pz.bFreqRequiresConfirm;
+            St.bDecryptFreqAllAligned = Pz.AreAllFreqAligned();
+            St.DecryptFreqCurrent.SetNum(Pz.FreqCount);
+            St.DecryptFreqTarget.SetNum(Pz.FreqCount);
+            St.DecryptFreqInverted.SetNum(Pz.FreqCount);
+            for (int32 K = 0; K < Pz.FreqCount; ++K)
+            {
+                St.DecryptFreqCurrent[K] = Pz.FreqCurrent[K];
+                St.DecryptFreqTarget[K] = Pz.FreqTarget[K];
+                St.DecryptFreqInverted[K] = Pz.FreqInverted[K] ? 1 : 0;
+            }
+        }
+        St.RadarEnemyRows.Reset();
+        for (const FMatchRobotSlot& Slot : MatchRobots)
+        {
+            if (Slot.Team != EnemyTeam) continue;
+            FRhine3DRadarTargetRow Row;
+            const TCHAR* RoleCn = Slot.RobotNumber == 7 ? TEXT("S7 哨兵")
+                : (Slot.RobotNumber == 3 ? TEXT("I3 步兵") : TEXT("I4 步兵"));
+            Row.Code = RoleCn;
+            Row.Progress = static_cast<float>(RadarRules.EnemyMarkProgress(bFriendlyRed, Slot.RobotNumber));
+            Row.VulnPct = RadarRules.EffectiveVulnerabilityOnRobot(Slot.Team == FieldTeam::Red, Slot.RobotNumber);
+            Row.bVisibleLos = RadarRules.IsEnemyVisibleLastScan(bFriendlyRed, Slot.RobotNumber);
+            Row.bAlive = Slot.State.Hp > 0;
+            St.RadarEnemyRows.Add(Row);
+        }
+    }
 
     auto WorldToArena = [](const FVector& LocCm, float& OutX, float& OutY)
     {
@@ -3073,11 +3888,21 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
         const FMatchRobotSlot& Slot = MatchRobots[Idx];
         const AVehicleRig* Vehicle = Slot.Vehicle.Get();
         if (!IsValid(Vehicle)) continue;
+        const bool bIsEnemySlot = (Slot.Team != OwnTeam);
+        const bool bEnemyMarked = bIsEnemySlot && RadarRules.IsEnemyMarkedOnMinimap(bFriendlyRed, Slot.RobotNumber);
+        // Fog of war: Infantry & Sentry minimap hides unmarked enemy robots until friendly radar locks P >= 100.
+        if (!St.bCommanderMode && bIsEnemySlot && !bEnemyMarked) continue;
         FRhine3DMapPin P;
         WorldToArena(Vehicle->GetActorLocation(), P.ArenaX, P.ArenaY);
         P.bIsRed = (Slot.Team == FieldTeam::Red);
         P.bIsSelf = (Idx == 0);
         P.Label = FString::FromInt(Slot.RobotNumber);
+        P.bRadarMarked = bEnemyMarked;
+        P.bRadarFriendlyTagged = !bIsEnemySlot && RadarRules.IsFriendlyTaggedOnMinimap(bFriendlyRed, Slot.RobotNumber);
+        P.RadarMarkProgress = bIsEnemySlot
+            ? static_cast<float>(RadarRules.EnemyMarkProgress(bFriendlyRed, Slot.RobotNumber)) : 0.0f;
+        P.RadarVulnPct = bIsEnemySlot
+            ? RadarRules.EffectiveVulnerabilityOnRobot(Slot.Team == FieldTeam::Red, Slot.RobotNumber) : 0;
         if (P.bIsSelf)
         {
             FVector GimbalFwd = Vehicle->GetActorForwardVector();
@@ -3095,6 +3920,60 @@ void ARMUCGameReferee::DrawRhineLab3DHud(AHUD* Hud, UCanvas* Canvas, double Gyro
             P.HeadingRad = FMath::Atan2(static_cast<float>(GimbalFwd.Y), static_cast<float>(-GimbalFwd.X));
         }
         St.MapPins.Add(P);
+    }
+
+    // RMUC 2027 Autonomous Micro-Aerial Hangar Telemetry & Airborne Minimap Pins
+    if (!bDartOnlyTestMode)
+    {
+        auto AerialStateCn = [](ERMUCAerialState S) -> const TCHAR*
+        {
+            switch (S)
+            {
+            case ERMUCAerialState::DockedReady:     return TEXT("待命");
+            case ERMUCAerialState::Takeoff:         return TEXT("起飞");
+            case ERMUCAerialState::OrbitPatrol:     return TEXT("巡飞");
+            case ERMUCAerialState::DiveApproach:    return TEXT("切入");
+            case ERMUCAerialState::DiveStrike:      return TEXT("俯冲");
+            case ERMUCAerialState::PullUp:          return TEXT("拉起");
+            case ERMUCAerialState::ReturningToBase: return TEXT("返航");
+            case ERMUCAerialState::Recharging:      return TEXT("换电");
+            case ERMUCAerialState::GroundedR48:     return TEXT("R48停");
+            case ERMUCAerialState::GroundedR49:     return TEXT("R49停");
+            default:                                return TEXT("待命");
+            }
+        };
+        const int32 OwnT = bFriendlyRed ? 0 : 1;
+        St.CommanderAerialRows.Reset();
+        for (int32 I = 0; I < FRMUCAerialSystemRules::DronesPerTeam; ++I)
+        {
+            const FRMUCAerialDrone& D = AerialRules.Teams[OwnT].Drones[I];
+            FRhine3DAerialDroneRow Row;
+            Row.Code = FString::Printf(TEXT("A%d"), I + 1);
+            Row.StateText = AerialStateCn(D.State);
+            Row.BatteryPct = static_cast<float>(D.BatteryFraction());
+            Row.bAirborne = D.IsAirborne();
+            Row.bDiving = (D.State == ERMUCAerialState::DiveStrike || D.State == ERMUCAerialState::DiveApproach);
+            Row.bGrounded = D.IsGrounded();
+            Row.Hits = D.HitsLanded;
+            St.CommanderAerialRows.Add(Row);
+        }
+        St.AerialMapPins.Reset();
+        for (int32 T = 0; T < 2; ++T)
+        {
+            const bool bPinRed = (T == 0);
+            if (!St.bCommanderMode && bPinRed != bFriendlyRed) continue;
+            for (int32 I = 0; I < FRMUCAerialSystemRules::DronesPerTeam; ++I)
+            {
+                const FRMUCAerialDrone& D = AerialRules.Teams[T].Drones[I];
+                if (!D.IsAirborne()) continue;
+                FRhine3DAerialMapPin AP;
+                WorldToArena(FVector(D.PosCm.X, D.PosCm.Y, D.PosCm.Z), AP.ArenaX, AP.ArenaY);
+                AP.bIsRed = bPinRed;
+                AP.bDiving = (D.State == ERMUCAerialState::DiveStrike || D.State == ERMUCAerialState::DiveApproach);
+                AP.Label = FString::Printf(TEXT("A%d"), I + 1);
+                St.AerialMapPins.Add(AP);
+            }
+        }
     }
 
     Rhine3DHud->UpdateFrame(World, St, World->GetDeltaSeconds());

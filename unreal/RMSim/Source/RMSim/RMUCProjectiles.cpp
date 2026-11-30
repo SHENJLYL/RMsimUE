@@ -7,6 +7,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "Kismet/GameplayStatics.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -24,6 +25,14 @@ constexpr double NormalRestitution = .42;
 constexpr double TangentRetention = .78;
 constexpr double ContactSkinCm = .10;
 constexpr double RestSpeedCmS = 45.;
+}
+
+bool ARMUCGameReferee::SuggestVirtualRunePath(const FVector& Start, const FVector& End, FVector& Velocity) const
+{
+    UGameplayStatics::FSuggestProjectileVelocityParameters Path(this, Start, End, float(LaunchSpeedCmS));
+    Path.OverrideGravityZ = -float(GravityCmS2);
+    Path.TraceOption = ESuggestProjVelocityTraceOption::DoNotTrace;
+    return UGameplayStatics::SuggestProjectileVelocity(Path, Velocity);
 }
 
 void ARMUCGameReferee::BindProjectileVehicleSurfaces(AVehicleRig* Vehicle)
@@ -90,6 +99,11 @@ FString ARMUCGameReferee::RequestRosShot(AVehicleRig* Robot, const FTransform& M
     if (!Shooter.OwnLogistics.ConsumeFortressRound(Points)) --Shooter.ProjectileAllowance17mm;
     Shooter.OwnLogistics.MarkCombat(MatchElapsedSeconds);
     ++Shooter.TotalShotsFired;
+    // RMUC 2027 Table 5-14: Infantry gains +1 XP per shot fired
+    if (Slot->IsInfantry())
+    {
+        AwardInfantryExperience(*Slot, 10, true);
+    }
     // RMUC 2027 §5.1.3: Shot is allowed to cross HeatLimit, then triggers overheat lock + FPV video cut until heat cools to 0!
     Shooter.BarrelHeat += HeatPerShot;
     Shooter.NextShotTime = MatchElapsedSeconds + ShotInterval;
@@ -141,7 +155,11 @@ FString ARMUCGameReferee::RequestRosShot(AVehicleRig* Robot, const FTransform& M
     Pellet.Velocity = Forward * LaunchSpeedCmS;
     Pellet.bFromRed = bRed;
     Pellet.ShooterRig = Robot;
-    URMUCPhysicalAudio::PlayFeeder(Robot, Pellet.Position);
+    static const bool bTracePhysicalAudio = FParse::Param(FCommandLine::Get(), TEXT("RefereePhysicalAudioTrace"));
+    if (bTracePhysicalAudio || (Robot == Rig && IsLocalHumanVehicleSeat()))
+    {
+        URMUCPhysicalAudio::PlayFeeder(Robot, Pellet.Position);
+    }
 
     auto* Sphere = NewObject<UStaticMeshComponent>(this);
     Sphere->SetupAttachment(RootComponent);
@@ -195,7 +213,17 @@ ARMUCGameReferee::EProjectileHit ARMUCGameReferee::ApplyProjectileDamage(
     if (FieldVisuals.GetRuneTarget(Hit, bTargetRed, Plate, &OffsetCm))
     {
         const int32 Ring = FMath::Clamp(11 - FMath::CeilToInt(OffsetCm / 1.5), 1, 10);
-        if (bTargetRed != Pellet.bFromRed || !RuneRules.Hit(bTargetRed, Plate, Ring)) return EProjectileHit::None;
+        const bool bTeamMatch = (bTargetRed == Pellet.bFromRed);
+        const bool bScored = bTeamMatch && RuneRules.Hit(bTargetRed, Plate, Ring);
+        static const bool bTraceRuneScore = FParse::Param(FCommandLine::Get(), TEXT("RefereeProjectileTrace"));
+        if (bTraceRuneScore)
+        {
+            const auto& Face = RuneRules.Get(bTargetRed);
+            UE_LOG(LogRMSim, Display, TEXT("RMUC_RUNE_REFEREE_SCORE team=%s plate=%d ring=%d offset_cm=%.2f accepted=%d phase=%d groups=%d hits=%d targets=%d"),
+                bTargetRed ? TEXT("red") : TEXT("blue"), Plate, Ring, OffsetCm, bScored ? 1 : 0,
+                int32(Face.State), Face.Groups, Face.Hits, Face.Targets);
+        }
+        if (!bScored) return EProjectileHit::None;
         if (ShooterSlot) RecordSlotHit(*ShooterSlot, 0); else RecordHit(Attacker, 0);
         return EProjectileHit::Rune;
     }
@@ -207,18 +235,25 @@ ARMUCGameReferee::EProjectileHit ARMUCGameReferee::ApplyProjectileDamage(
         FieldVisuals.OutpostsAreReady() ? nullptr : CollisionCentrePlatform, bTargetRed, bOutpost,
         FieldVisuals.GetCentreVisibilityComponent())) return EProjectileHit::None;
 
-    const auto& Attack = RuneRules.Get(Pellet.bFromRed);
     const FieldTeam Site = bTargetRed ? FieldTeam::Red : FieldTeam::Blue;
     const FieldTeam DefendingTeam = bOutpost ? FieldRules.Get(Site).OutpostOwner : Site;
-    const auto& Defence = RuneRules.Get(DefendingTeam == FieldTeam::Red);
-    const double AttackMultiplier = RuneRules.EffectiveBuffRemaining(Pellet.bFromRed) > 0. && Attack.AttackPercent > 0
-        ? Attack.AttackPercent / 100. : 1.;
-    const int32 DefencePercent = RuneRules.EffectiveBuffRemaining(DefendingTeam == FieldTeam::Red) > 0.
-        ? Defence.DefencePercent : 0;
-    const int32 Damage = FMath::RoundToInt(20. * AttackMultiplier * (1. - DefencePercent / 100.));
+    const int32 Damage = ComputeStructureHitDamage(Attacker, DefendingTeam, 20, false);
     const int32 Lost = ApplyFieldStructureHit(bTargetRed, bOutpost, Pellet.bFromRed, Damage);
     if (Lost <= 0) return EProjectileHit::None;
-    if (ShooterSlot) RecordSlotHit(*ShooterSlot, Lost); else RecordHit(Attacker, Lost);
+    if (ShooterSlot)
+    {
+        RecordSlotHit(*ShooterSlot, Lost);
+        // RMUC 2027 Table 5-14: Outpost +2 XP/dmg, Base +ceil(dmg/2) XP
+        if (ShooterSlot->IsInfantry())
+        {
+            const int32 XpTenths = bOutpost ? (Lost * 20) : (((Lost + 1) / 2) * 10);
+            AwardInfantryExperience(*ShooterSlot, XpTenths, true);
+        }
+    }
+    else
+    {
+        RecordHit(Attacker, Lost);
+    }
     return EProjectileHit::Armor;
 }
 
@@ -287,7 +322,13 @@ void ARMUCGameReferee::StepProjectiles(double DeltaSeconds)
 
             const EProjectileHit Result = ApplyProjectileDamage(Pellet, Hit, ClosingSpeed);
             Pellet.bDamageCredited |= Result != EProjectileHit::None;
-            URMUCPhysicalAudio::PlayImpact(GetWorld(), Hit, ClosingSpeed, Result == EProjectileHit::Armor);
+            static const bool bTracePhysicalAudio = FParse::Param(FCommandLine::Get(), TEXT("RefereePhysicalAudioTrace"));
+            const bool bHumanRelevantImpact = bTracePhysicalAudio ||
+                (IsLocalHumanVehicleSeat() && (Pellet.ShooterRig.Get() == Rig || Hit.GetActor() == Rig));
+            if (bHumanRelevantImpact)
+            {
+                URMUCPhysicalAudio::PlayImpact(GetWorld(), Hit, ClosingSpeed, Result == EProjectileHit::Armor);
+            }
             // Reflect the normal component and preserve only part of the tangential motion.
             const FVector Tangent = Relative + ClosingSpeed * Normal;
             Pellet.Velocity = SurfaceVelocity + TangentRetention * Tangent + NormalRestitution * ClosingSpeed * Normal;

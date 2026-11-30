@@ -95,6 +95,7 @@ public:
     void GetGimbalTargets(double& YawRad, double& PitchRad) const { YawRad = MujocoDynamics ? MujocoYawTarget : ManualYaw; PitchRad = MujocoDynamics ? MujocoPitchTarget : ManualPitch; }
     void NudgeGimbal(double DeltaYawRad, double DeltaPitchRad,
         double YawFeedforwardRadS=0, double PitchFeedforwardRadS=0, double ExpiresWall=0);
+    void SetWorldGimbalDirection(const FVector& WorldDirUE, bool bEnabled = true);
     bool GetRosGimbalGeometry(const USceneCaptureComponent2D* Camera,FString& YawName,FString& PitchName,double& PitchMin,double& PitchMax) const;
     // Query-only kinematic obstacle guard. Returns false if any requested motion was blocked.
     bool MoveManual(const FVector& LocalDeltaCm, double DeltaYawDegrees);

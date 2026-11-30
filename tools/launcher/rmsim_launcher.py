@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -22,6 +23,45 @@ from tkinter import filedialog, messagebox, ttk
 REPO_ROOT = Path(__file__).resolve().parents[2]
 VEHICLES_DIR = REPO_ROOT / "assets" / "vehicles"
 MAPS_DIR = REPO_ROOT / "assets" / "maps"
+
+
+def discover_ue_root() -> str:
+    env_ue = os.environ.get("UE_ROOT", "").strip()
+    if env_ue and (Path(env_ue) / "Engine" / "Binaries" / "Win64" / "UnrealEditor.exe").is_file():
+        return env_ue
+    for cand in (
+        Path(r"C:\Program Files\Epic Games\UE_5.8"),
+        Path(r"D:\Program Files\Epic Games\UE_5.8"),
+        Path(r"D:\Epic Games\UE_5.8"),
+        Path(r"E:\Epic Games\UE_5.8"),
+        Path(r"E:\simulator-tools\UE_5.8"),
+    ):
+        if (cand / "Engine" / "Binaries" / "Win64" / "UnrealEditor.exe").is_file():
+            return str(cand)
+    return env_ue or r"C:\Program Files\Epic Games\UE_5.8"
+
+
+def discover_rune_vision_sdk(repo_root: Path) -> Path | None:
+    dll = repo_root / "artifacts" / "build" / "rmuc-rune-vision" / "rmsim_rune_vision.dll"
+    model = repo_root / "third_party" / "hwauto_buff2026" / "buff.onnx"
+    if not dll.is_file() or not model.is_file():
+        return None
+    candidates: list[Path] = []
+    for env_key in ("RMSIM_RUNE_SDK", "RMSIM_NATIVE_PREFIX"):
+        value = os.environ.get(env_key, "").strip()
+        if value:
+            candidates.append(Path(value))
+    candidates.append(repo_root / "runtime" / "ros2_env" / "Library")
+    candidates.append(repo_root / "tools" / "environment" / ".pixi" / "envs" / "default" / "Library")
+    candidates.append(repo_root / ".pixi" / "envs" / "default" / "Library")
+    detached = os.environ.get("PIXI_DETACHED_ENVIRONMENTS", "").strip()
+    for cache_root in [Path(detached)] if detached else [Path(r"E:\simulator-cache\environments")]:
+        if cache_root.is_dir():
+            candidates.extend(sorted(cache_root.glob("*/envs/default/Library")))
+    for prefix in candidates:
+        if (prefix / "bin").is_dir():
+            return prefix
+    return None
 
 
 def load_json_safe(path: Path) -> dict | None:
@@ -111,6 +151,8 @@ def discover_maps() -> list[dict]:
     return items
 
 
+COMMANDER_ROLE = "C0 指挥手"
+
 ROLE_TO_ARMOR_NUMBER = {
     "S7 哨兵": 7,
     "I3 步兵": 3,
@@ -121,58 +163,80 @@ ROLE_TO_ARMOR_NUMBER = {
 def match_roster_payload(roster: dict[str, list[dict]], pilot: tuple[str, int],
                          map_entry: dict, auto_sentry: bool) -> dict:
     teams = ("red", "blue")
-    for team in teams:
-        seats = roster.get(team) or []
-        if not (1 <= len(seats) <= 3):
-            raise ValueError("红蓝双方每队需配置 1 至 3 辆车（S7 哨兵 / I3 步兵 / I4 步兵）。")
     primary_team, primary_idx = pilot
-    if primary_team not in teams or not (0 <= primary_idx < len(roster[primary_team])):
-        raise ValueError("请为比赛选择有效的视角。")
+    if primary_team not in teams or not (0 <= primary_idx < len(roster.get(primary_team) or [])):
+        raise ValueError("请为比赛选择有效的视角席位。")
     if not all(map_entry["team_spawns"].get(team) for team in teams):
         raise ValueError("比赛地图必须同时具有红方和蓝方出生点。")
 
+    selected_pilot_item = roster[primary_team][primary_idx]
+    is_commander_pilot = selected_pilot_item.get("role") == COMMANDER_ROLE
+
     robot_spawns = map_entry.get("robot_spawns") or {}
     normalized: dict[str, list[dict]] = {"red": [], "blue": []}
+    commander_seats: dict[str, dict] = {}
     ros_teams: list[str] = []
+    mapped_primary_vehicle_idx = 0
+
     for team in teams:
+        seats = roster.get(team) or []
         used_nums: set[int] = set()
-        for item in roster[team]:
+        for raw_idx, item in enumerate(seats):
             role = item.get("role", "S7 哨兵")
+            ctrl = item.get("control", "ai")
+            if role == COMMANDER_ROLE:
+                if team in commander_seats:
+                    raise ValueError(f"{'红方' if team == 'red' else '蓝方'}只能配置 1 个「{COMMANDER_ROLE}」席位。")
+                commander_seats[team] = {
+                    "role": COMMANDER_ROLE,
+                    "control": "manual" if (is_commander_pilot and team == primary_team) else ctrl,
+                    "occupied": bool((is_commander_pilot and team == primary_team) or ctrl == "manual"),
+                }
+                continue
             if item.get("vehicle_id") != "aim_sentry" or role not in ROLE_TO_ARMOR_NUMBER:
-                raise ValueError("当前比赛支持 AIM 底盘的 S7 哨兵、I3 步兵、I4 步兵。")
+                raise ValueError("当前比赛支持 AIM 底盘的 S7 哨兵、I3 步兵、I4 步兵，以及独立 C0 指挥手席位。")
             num = int(item.get("armor_number", ROLE_TO_ARMOR_NUMBER[role]))
             if num in used_nums:
                 raise ValueError(f"{'红方' if team == 'red' else '蓝方'}存在重复的 #{num} 号车，请移除重复席位。")
             used_nums.add(num)
-            ctrl = item.get("control", "ai")
             if ctrl == "sentry_ws" and num != 7:
                 raise ValueError("步兵（I3/I4）暂不支持 sentry_ws，请改为「操作手手操」或「裁判AI目标车」。")
+            # When player occupies the Commander seat, ensure ground vehicles run autonomously.
+            effective_ctrl = "ai" if (is_commander_pilot and ctrl == "manual") else ctrl
             spawn_id = robot_spawns.get((team, num)) or map_entry["team_spawns"][team]
             seat_copy = {
                 "role": role,
                 "vehicle_id": "aim_sentry",
-                "control": ctrl,
+                "control": effective_ctrl,
                 "armor_number": num,
                 "spawn_id": spawn_id,
             }
+            veh_idx = len(normalized[team])
             normalized[team].append(seat_copy)
-            if ctrl == "sentry_ws" and team not in ros_teams:
+            if not is_commander_pilot and team == primary_team and raw_idx == primary_idx:
+                mapped_primary_vehicle_idx = veh_idx
+            if effective_ctrl == "sentry_ws" and team not in ros_teams:
                 ros_teams.append(team)
+
+        if not (1 <= len(normalized[team]) <= 3):
+            raise ValueError("红蓝双方每队需配置 1 至 3 辆地面车（S7 哨兵 / I3 步兵 / I4 步兵），指挥手不占车辆名额。")
 
     if len(ros_teams) > 2:
         raise ValueError("一场比赛最多支持两辆 sentry_ws 哨兵（红蓝各一）。")
-    primary = normalized[primary_team][primary_idx]
+    primary = normalized[primary_team][mapped_primary_vehicle_idx]
     ros_team = "both" if len(ros_teams) == 2 else (ros_teams[0] if ros_teams else "")
     return {
         "map_id": map_entry["id"],
         "map_path": map_entry["path"],
         "red": normalized["red"],
         "blue": normalized["blue"],
+        "commander_seats": commander_seats,
+        "primary_seat_type": "commander" if is_commander_pilot else "vehicle",
         "primary_team": primary_team,
-        "primary_index": primary_idx,
-        "primary_role": primary["role"],
-        "primary_control": primary["control"],
-        "primary_armor_number": primary["armor_number"],
+        "primary_index": mapped_primary_vehicle_idx,
+        "primary_role": COMMANDER_ROLE if is_commander_pilot else primary["role"],
+        "primary_control": "commander" if is_commander_pilot else primary["control"],
+        "primary_armor_number": 0 if is_commander_pilot else primary["armor_number"],
         "primary_spawn_id": primary["spawn_id"],
         "ros_team": ros_team,
         "ros_teams": ros_teams,
@@ -200,11 +264,13 @@ class RMSimLauncherApp(tk.Tk):
                 {"role": "S7 哨兵", "vehicle_id": default_veh, "control": "sentry_ws"},
                 {"role": "I3 步兵", "vehicle_id": default_veh, "control": "ai"},
                 {"role": "I4 步兵", "vehicle_id": default_veh, "control": "ai"},
+                {"role": COMMANDER_ROLE, "vehicle_id": "commander", "control": "ai"},
             ],
             "blue": [
                 {"role": "S7 哨兵", "vehicle_id": default_veh, "control": "sentry_ws"},
                 {"role": "I3 步兵", "vehicle_id": default_veh, "control": "manual"},
                 {"role": "I4 步兵", "vehicle_id": default_veh, "control": "ai"},
+                {"role": COMMANDER_ROLE, "vehicle_id": "commander", "control": "ai"},
             ],
         }
         # Explicit operator pilot target: (team_key, index_in_team_list)
@@ -291,7 +357,7 @@ class RMSimLauncherApp(tk.Tk):
         # 2A. Match Mode Two-Team Roster Builder (shown in match mode)
         self.match_frame = ttk.LabelFrame(
             body,
-            text=" 2. RMUC 2027 比赛编队 · 最多 6 车（红蓝各 S7 哨兵 + I3/I4 步兵） ",
+            text=" 2. RMUC 2027 比赛编队 · 每队最多 3 地面车 + 1 独立 C0 指挥手席位 ",
             style="Card.TLabelframe",
             padding=10,
         )
@@ -299,7 +365,7 @@ class RMSimLauncherApp(tk.Tk):
         self.match_frame.columnconfigure(1, weight=1)
 
         veh_ids = ["aim_sentry"]
-        roles = ["S7 哨兵", "I3 步兵", "I4 步兵"]
+        roles = ["S7 哨兵", "I3 步兵", "I4 步兵", COMMANDER_ROLE]
         ctrl_labels = ["sentry_ws 导航 (ROS 2)", "操作手手操 (键鼠)", "裁判AI目标车"]
         self._ctrl_label_to_key = {
             "sentry_ws 导航 (ROS 2)": "sentry_ws",
@@ -381,6 +447,12 @@ class RMSimLauncherApp(tk.Tk):
         ).pack(side="left")
         ttk.Button(
             pilot_bar,
+            text="飞镖专项测试",
+            style="Secondary.TButton",
+            command=self._launch_dart_only_test,
+        ).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            pilot_bar,
             text="双哨兵 1v1",
             style="Secondary.TButton",
             command=self._apply_preset_2v2_sentry,
@@ -425,7 +497,7 @@ class RMSimLauncherApp(tk.Tk):
         self.match_gpu_lidar_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
             match_opt_row,
-            text="GPU 满血雷达（200k×2）",
+            text="GPU 雷达（每车 20,000 槽/帧）",
             variable=self.match_gpu_lidar_var,
             style="Card.TCheckbutton",
         ).pack(side="left")
@@ -627,15 +699,20 @@ class RMSimLauncherApp(tk.Tk):
         for team_key, lb in self.team_listboxes.items():
             lb.delete(0, "end")
             for idx, item in enumerate(self.match_roster[team_key]):
-                ctrl_txt = self._ctrl_key_to_label.get(item["control"], item["control"])
+                is_cmd = item["role"] == COMMANDER_ROLE
+                ctrl_txt = ("指挥手操作" if item["control"] == "manual" else "自动战术AI") if is_cmd else self._ctrl_key_to_label.get(item["control"], item["control"])
+                unit_txt = "飞镖/无人机独立席" if is_cmd else item["vehicle_id"]
                 star = "★ [我的视角] " if valid_pilot == (team_key, idx) else "   "
-                lb.insert("end", f"{star}{idx + 1}. [{item['role']}] {item['vehicle_id']} | {ctrl_txt}")
+                lb.insert("end", f"{star}{idx + 1}. [{item['role']}] {unit_txt} | {ctrl_txt}")
         if valid_pilot:
             pt_team, pt_idx = valid_pilot
             p_item = self.match_roster[pt_team][pt_idx]
             team_cn = "红方" if pt_team == "red" else "蓝方"
-            mode_cn = "键鼠手操" if p_item["control"] == "manual" else ("随车观战 sentry_ws 导航" if p_item["control"] == "sentry_ws" else "观战 AI")
-            self.pilot_summary_var.set(f"★ 当前驾驶席: {team_cn} · {p_item['role']} ({p_item['vehicle_id']}) — {mode_cn}")
+            if p_item["role"] == COMMANDER_ROLE:
+                self.pilot_summary_var.set(f"★ 当前席位: {team_cn} · {COMMANDER_ROLE}（俯视 / 己方观战 / 飞镖指挥 / 无人机预留）")
+            else:
+                mode_cn = "键鼠手操" if p_item["control"] == "manual" else ("随车观战 sentry_ws 导航" if p_item["control"] == "sentry_ws" else "观战 AI")
+                self.pilot_summary_var.set(f"★ 当前驾驶席: {team_cn} · {p_item['role']} ({p_item['vehicle_id']}) — {mode_cn}")
         else:
             self.pilot_summary_var.set("★ 当前驾驶席: 未选择（请先添加至少 1 辆车）")
 
@@ -649,6 +726,17 @@ class RMSimLauncherApp(tk.Tk):
         if 0 <= idx < len(self.match_roster[team_key]):
             self.pilot_target = (team_key, idx)
             item = self.match_roster[team_key][idx]
+            # Switching pilot to any infantry seat automatically makes it the single manual vehicle
+            # and returns any previously manual ground seat to AI so no car is left AFK at spawn.
+            if item["role"] in ("I3 步兵", "I4 步兵") and item["control"] == "ai":
+                item["control"] = "manual"
+            if item["role"] != COMMANDER_ROLE and item["control"] == "manual":
+                for other_team in ("red", "blue"):
+                    for other_idx, other in enumerate(self.match_roster[other_team]):
+                        if (other_team, other_idx) == (team_key, idx):
+                            continue
+                        if other["role"] != COMMANDER_ROLE and other["control"] == "manual":
+                            other["control"] = "ai"
             self._refresh_roster_lists()
             team_cn = "红方" if team_key == "red" else "蓝方"
             self._log(f"[驾驶席] 已选择: {team_cn} {item['role']} ({item['vehicle_id']}, {item['control']})")
@@ -660,16 +748,18 @@ class RMSimLauncherApp(tk.Tk):
                 {"role": "S7 哨兵", "vehicle_id": default_veh, "control": "sentry_ws"},
                 {"role": "I3 步兵", "vehicle_id": default_veh, "control": "ai"},
                 {"role": "I4 步兵", "vehicle_id": default_veh, "control": "ai"},
+                {"role": COMMANDER_ROLE, "vehicle_id": "commander", "control": "ai"},
             ],
             "blue": [
                 {"role": "S7 哨兵", "vehicle_id": default_veh, "control": "sentry_ws"},
                 {"role": "I3 步兵", "vehicle_id": default_veh, "control": "manual"},
                 {"role": "I4 步兵", "vehicle_id": default_veh, "control": "ai"},
+                {"role": COMMANDER_ROLE, "vehicle_id": "commander", "control": "ai"},
             ],
         }
         self.pilot_target = ("blue", 1)
         self._refresh_roster_lists()
-        self._log("[比赛编队] 已切换为 6 车完整编队（红蓝双全自动哨兵 + 4 步兵，默认手操蓝方 I3 步兵）。")
+        self._log("[比赛编队] 已切换为 6 车 + 双指挥手独立席位编队（双击或选中「C0 指挥手」设为我的视角即可以指挥手身份参战）。")
 
     def _apply_preset_2v2_sentry(self) -> None:
         default_veh = "aim_sentry"
@@ -686,11 +776,11 @@ class RMSimLauncherApp(tk.Tk):
         veh_id = self.team_veh_vars[team_key].get()
         ctrl = self._ctrl_label_to_key.get(self.team_ctrl_vars[team_key].get(), "manual")
         if role != "S7 哨兵" and ctrl == "sentry_ws":
-            messagebox.showwarning("配置提示", "步兵（I3/I4）暂不支持 sentry_ws，请改为「操作手手操」或「裁判AI目标车」。")
+            messagebox.showwarning("配置提示", f"{role} 暂不支持 sentry_ws，请改为「操作手手操」或「裁判AI目标车」。")
             return
         seats = self.match_roster[team_key]
         existing = next((i for i, item in enumerate(seats) if item["role"] == role), None)
-        entry = {"role": role, "vehicle_id": veh_id, "control": ctrl}
+        entry = {"role": role, "vehicle_id": "commander" if role == COMMANDER_ROLE else veh_id, "control": ctrl}
         if existing is not None:
             seats[existing] = entry
         else:
@@ -787,6 +877,28 @@ class RMSimLauncherApp(tk.Tk):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def _launch_dart_only_test(self) -> None:
+        rmuc_map = next((m for m in self.maps if m["id"] == "rmuc2027"), None)
+        vehicle = next((v for v in self.vehicles if v["id"] == "aim_sentry"), None)
+        if not rmuc_map or not vehicle:
+            messagebox.showerror("缺少资源", "飞镖专项测试需要 RMUC 2027 地图包与基础车辆包。")
+            return
+        cmd = [
+            "powershell.exe", "-NoProfile", "-File",
+            str(REPO_ROOT / "tools/unreal/Start-Simulator.ps1"),
+            "-Vehicle", vehicle["path"],
+            "-Map", rmuc_map["path"],
+            "-SpawnId", "red",
+            "-DartOnlyTest",
+            "-PhysicsBackend", "mujoco",
+            "-RenderScale", self.scale_var.get(),
+        ]
+        if self.match_no_lumen_var.get():
+            cmd.append("-NoLumen")
+        self._log("\n================ RMUC 2027 飞镖专项测试模式 ================")
+        self._log("纯飞镖场地模式（无限镖 / 无6车ROS）：[K/Space] 开闸发射 · [Shift+K] 切换目标 · [0] 棚内俯视")
+        self._run_background(cmd, "RMUC 2027 飞镖专项测试")
+
     def _launch_match(self) -> None:
         rmuc_map = next((m for m in self.maps if m["id"] == "rmuc2027"), None)
         vehicle = next((v for v in self.vehicles if v["id"] == "aim_sentry"), None)
@@ -837,10 +949,17 @@ class RMSimLauncherApp(tk.Tk):
         self.match_owns_connector = roster["auto_sentry_ws"]
         if self.match_preparation_var.get():
             cmd.append("-MatchPreparation")
+        if roster.get("primary_seat_type") == "commander":
+            cmd += ["-CommanderSeat", team]
         if self.match_no_lumen_var.get():
             cmd.append("-NoLumen")
         if ros_team:
             nav_source = self.nav_yaml_var.get().strip()
+            rune_sdk = discover_rune_vision_sdk(REPO_ROOT) if self.match_owns_connector else None
+            effective_camera_hz = (
+                int(camera_hz) if camera_hz and float(camera_hz).is_integer()
+                else (camera_hz or 15)
+            )
             cmd += [
                 "-RosVehicleTeam", ros_team,
                 "-RosBridge", "-RosControl", "-RosAimControl", "-RosImu", "-RosLidar",
@@ -848,7 +967,7 @@ class RMSimLauncherApp(tk.Tk):
                 "-RobotId", robot_id,
                 "-RosPort", port,
                 "-Domain", domain,
-                "-CameraHz", str(int(camera_hz) if camera_hz and float(camera_hz).is_integer() else (camera_hz or 15)),
+                "-CameraHz", str(effective_camera_hz),
             ]
             if ros_team != "both":
                 self.match_connector = self._external_sentry_command(
@@ -856,17 +975,29 @@ class RMSimLauncherApp(tk.Tk):
                 )
             if self.match_owns_connector:
                 cmd.append("-AutoSentry")
+                if rune_sdk is not None:
+                    cmd += ["-RuneVisionNativePrefix", str(rune_sdk)]
                 if nav_source:
                     cmd += ["-NavigationSource", nav_source]
+        elif roster.get("primary_control") == "manual":
+            # Honor custom port / domain / robot_id even when 0 sentry_ws seats are active.
+            cmd += ["-RobotId", robot_id, "-RosPort", port, "-Domain", domain]
 
         self._log("\n================ RMUC 2027 比赛开启 ================")
-        self._log(f"红方 {roster['red'][0]['control']} · 蓝方 {roster['blue'][0]['control']} · 本机视角 {team}")
+        self._log(
+            f"红方 {roster['red'][0]['control']} · 蓝方 {roster['blue'][0]['control']} · "
+            f"本机视角 {team} {roster['primary_role']} ({roster['primary_control']}, spawn={roster['primary_spawn_id']})"
+        )
         self._log(f"编队清单已写入: {roster_path}")
         if ros_team == "both":
-            lidar_label = "GPU BVH 满血 200k×2" if self.match_gpu_lidar_var.get() else "CPU Chaos 0.25× (50k×2)"
+            lidar_label = (
+                "GPU BVH，每车 20,000 槽/帧" if self.match_gpu_lidar_var.get()
+                else "CPU Chaos，每车 5,000 槽/帧"
+            )
+            rune_label = " · 浙大能量机关视觉" if rune_sdk is not None else ""
             self._log(
                 f"双全自动 ROS 2 哨兵已启用：红方 port={port} domain={domain}，"
-                f"蓝方 port={int(port)+1} domain={int(domain)+1}（1280×720@15Hz 相机 · {lidar_label}）。"
+                f"蓝方 port={int(port)+1} domain={int(domain)+1}（1280×720@{effective_camera_hz}Hz 相机 · {lidar_label}{rune_label}）。"
             )
         elif ros_team:
             self._log(f"ROS 2 参赛车辆为 {ros_team} ({robot_id})，定位从 {rmuc_map['team_spawns'][ros_team]} 出生点初始化。")
@@ -878,7 +1009,7 @@ class RMSimLauncherApp(tk.Tk):
             self._launch_match()
             return
         if mode == "nav_baseline":
-            ue_root = os.environ.get("UE_ROOT", r"E:\simulator-tools\UE_5.8")
+            ue_root = discover_ue_root()
             self._run_background(
                 [
                     "powershell.exe",
@@ -904,7 +1035,7 @@ class RMSimLauncherApp(tk.Tk):
             )
             return
         if mode == "flanders":
-            ue_root = os.environ.get("UE_ROOT", r"E:\simulator-tools\UE_5.8")
+            ue_root = discover_ue_root()
             self._run_background(
                 [
                     "powershell.exe",
@@ -1023,8 +1154,9 @@ class RMSimLauncherApp(tk.Tk):
         self.match_connector = None
         self.match_owns_connector = False
         # Also close any UnrealEditor.exe / rviz2.exe belonging to this RMSim workspace.
+        uproj_norm = str((REPO_ROOT / "unreal" / "RMSim" / "RMSim.uproject").resolve()).replace("\\", "/").lower()
         cleanup_ps = (
-            "$proj = 'd:/simulator/unreal/rmsim/rmsim.uproject'; "
+            f"$proj = '{uproj_norm}'; "
             "Get-CimInstance Win32_Process -Filter \"Name='UnrealEditor.exe' OR Name='RMSim.exe' OR Name='rviz2.exe'\" | "
             "Where-Object { $_.Name -eq 'rviz2.exe' -or $_.Name -eq 'RMSim.exe' -or ($_.CommandLine -and $_.CommandLine.Replace('\\','/').ToLowerInvariant().Contains($proj)) } | "
             "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"

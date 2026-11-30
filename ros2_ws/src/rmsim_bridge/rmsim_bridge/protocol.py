@@ -224,6 +224,17 @@ def match_ammo_purchase_packet(state, sequence, robot_id, purchase_mode):
     return json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
+def match_rune_activate_packet(state, sequence, robot_id, rune_request=1):
+    referee = state.get('referee') or {}
+    if not (state.get('drive') or {}).get('match_autonomy') or referee.get('game_status', {}).get('game_progress') != 4:
+        raise ProtocolError('rune activation requires an active simulator match seat')
+    payload = dict(v=1, kind='match_rune_activate', session=state['session'], epoch=state['epoch'],
+                   seq=integer(sequence, 'sequence', 1), stamp_ns=state['sim_time_ns'],
+                   frame_id=identifier(robot_id)+'/base_link',
+                   rune_request=integer(rune_request, 'rune request', 1, 1))
+    return json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8') + b'\n'
+
+
 def hold_aim():
     return dict(yaw_type=0,pitch_type=0,yaw=0.,pitch=0.,yaw_rate=0.,pitch_rate=0.,
                 yaw_min=-math.pi,yaw_max=math.pi,pitch_min=-math.pi/2,pitch_max=math.pi/2,fire=0,permit=0)
@@ -250,6 +261,24 @@ def aim_packet(state, sequence, stamp_ns, command, frame_id="rmsim_world"):
     payload=dict(v=1,kind='aim',session=state['session'],epoch=state['epoch'],seq=sequence,stamp_ns=stamp_ns,frame_id=frame_id)
     payload.update(command)
     return json.dumps(payload,allow_nan=False,separators=(',',':')).encode('utf-8')+b'\n'
+
+
+def manual_target_packet(state, sequence, stamp_ns, armor_yaw, armor_pitch, armor_dist_m, visible=True):
+    integer(sequence, 'manual target sequence', 1)
+    integer(stamp_ns, 'manual target stamp')
+    vis = 1 if visible else 0
+    if vis:
+        yaw = number(armor_yaw, 'armor_yaw')
+        pitch = number(armor_pitch, 'armor_pitch')
+        dist = number(armor_dist_m, 'armor_dist_m')
+        if abs(yaw) > math.pi or abs(pitch) > math.pi / 2 or not (0.1 <= dist <= 60.0):
+            raise ProtocolError('manual armor target out of bounds')
+    else:
+        yaw = pitch = dist = 0.0
+    payload = dict(v=1, kind='manual_target', session=state['session'], epoch=state['epoch'],
+                   seq=sequence, stamp_ns=stamp_ns, frame_id='rmsim_world',
+                   visible=vis, armor_yaw=yaw, armor_pitch=pitch, armor_dist_m=dist)
+    return json.dumps(payload, allow_nan=False, separators=(',', ':')).encode('utf-8') + b'\n'
 
 
 def validate_imu(data,robot,sim_time):
